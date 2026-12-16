@@ -186,7 +186,11 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use iroh::EndpointId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// ALPN for the SFU protocol.
+/// Version of the SFU protocol. A client reads it from the info document and
+/// tells its user to update when it's higher than its own, so raise it, the
+/// ALPN and the SDK's `KeepTalkingIrohSFUFrame.version` together.
+pub const SFU_VERSION: u32 = 3;
+/// ALPN for the SFU protocol; ends in [`SFU_VERSION`].
 pub const SFU_ALPN: &[u8] = b"keeptalking/sfu/3";
 /// Largest presence blob a FOLLOW entry may carry. Real blobs are ~112 bytes.
 pub const MAX_PRESENCE_LEN: usize = 1024;

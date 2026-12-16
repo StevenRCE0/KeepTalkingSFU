@@ -264,6 +264,7 @@ async fn info_endpoint_serves_sfu_id() {
         ok.contains(&format!(r#""sfu":"{}""#, h.sfu.sfu_id())),
         "{ok}"
     );
+    assert!(ok.contains(r#""version":3,"#), "{ok}");
     assert!(ok.contains(r#""alpn":"keeptalking/sfu/3""#), "{ok}");
     assert!(ok.contains(r#""qad_port":7842"#), "{ok}");
     assert!(get("/other").await.starts_with("HTTP/1.1 404"));

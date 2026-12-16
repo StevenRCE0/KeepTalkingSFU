@@ -4,7 +4,8 @@
 //! for the SFU id.
 //!
 //! `GET /kt/sfu` returns
-//! `{"sfu":"<hex id>","relay":"<url>","alpn":"keeptalking/sfu/3","qad_port":7842}`.
+//! `{"sfu":"<hex id>","relay":"<url>","version":3,"alpn":"keeptalking/sfu/3","qad_port":7842}`.
+//! `version` is [`SFU_VERSION`]; `alpn` stays for clients older than it.
 //! Anything else is a 404. Hand-rolled on purpose: one route, no framework.
 //! [`fetch_info`] is the matching client (used by `kt-probe --info`).
 
@@ -20,7 +21,7 @@ use tokio::{
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::proto::SFU_ALPN;
+use crate::proto::{SFU_ALPN, SFU_VERSION};
 
 /// Path of the info document.
 pub const INFO_PATH: &str = "/kt/sfu";
@@ -34,7 +35,7 @@ const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 pub fn sfu_info_json(sfu: &str, relay: &str, qad_port: Option<u16>) -> String {
     let qad = qad_port.map_or_else(|| "null".to_string(), |port| port.to_string());
     format!(
-        r#"{{"sfu":"{sfu}","relay":"{relay}","alpn":"{}","qad_port":{qad}}}"#,
+        r#"{{"sfu":"{sfu}","relay":"{relay}","version":{SFU_VERSION},"alpn":"{}","qad_port":{qad}}}"#,
         String::from_utf8_lossy(SFU_ALPN)
     )
 }
@@ -122,7 +123,7 @@ async fn respond(
 pub struct SfuInfo {
     pub sfu: EndpointId,
     pub relay: RelayUrl,
-    pub alpn: String,
+    pub version: u32,
     pub qad_port: Option<u16>,
 }
 
@@ -132,7 +133,7 @@ impl SfuInfo {
     pub fn parse(json: &str) -> Result<Self> {
         let sfu = json_field(json, "sfu").context("info has no \"sfu\"")?;
         let relay = json_field(json, "relay").context("info has no \"relay\"")?;
-        let alpn = json_field(json, "alpn").context("info has no \"alpn\"")?;
+        let version = json_field(json, "version").context("info has no \"version\"")?;
         let qad_port = match json_field(json, "qad_port") {
             None | Some("null") => None,
             Some(port) => Some(port.parse().context("bad qad_port")?),
@@ -140,7 +141,7 @@ impl SfuInfo {
         Ok(Self {
             sfu: EndpointId::from_str(sfu).context("bad sfu id")?,
             relay: relay.parse().context("bad relay url")?,
-            alpn: alpn.to_string(),
+            version: version.parse().context("bad version")?,
             qad_port,
         })
     }
@@ -202,10 +203,9 @@ pub async fn fetch_info(url: &Url, ca: Option<&CaTlsConfig>) -> Result<SfuInfo> 
     );
     let info = SfuInfo::parse(body)?;
     ensure!(
-        info.alpn.as_bytes() == SFU_ALPN,
-        "the SFU speaks {}, this build speaks {}",
-        info.alpn,
-        String::from_utf8_lossy(SFU_ALPN)
+        info.version == SFU_VERSION,
+        "the SFU speaks version {}, this build {SFU_VERSION}",
+        info.version
     );
     Ok(info)
 }
@@ -245,12 +245,20 @@ mod tests {
             SfuInfo {
                 sfu: id,
                 relay: "https://relay.example/".parse().unwrap(),
-                alpn: "keeptalking/sfu/3".into(),
+                version: SFU_VERSION,
                 qad_port: Some(7842),
             }
         );
         let json = sfu_info_json(&id.to_string(), "https://relay.example/", None);
         assert_eq!(SfuInfo::parse(&json).unwrap().qad_port, None);
         assert!(SfuInfo::parse(r#"{"hub":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn alpn_ends_in_the_version() {
+        assert_eq!(
+            SFU_ALPN,
+            format!("keeptalking/sfu/{SFU_VERSION}").as_bytes()
+        );
     }
 }

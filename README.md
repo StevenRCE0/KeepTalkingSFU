@@ -4,7 +4,7 @@ A Rust rewrite of the KeepTalking SFU. It does three things:
 
 - **Relay.** It embeds [`iroh-relay`](https://docs.rs/iroh-relay). The relay coordinates hole punching and carries traffic between peers that can't reach each other directly. It only ever sees QUIC ciphertext.
 - **SFU.** An iroh endpoint keeps one room per **topic**: 32 bytes the clients derive from their context secret, so the SFU never learns which context a room is. It relays each member's sealed presence blob and, when a sender chooses SFU delivery, fans a published payload or datagram out to the rest of the room so the sender uploads once, or hands a payload to one named member, so large rooms don't need a full mesh. Payloads travel on three prioritised lanes (control, interactive, bulk), so a large transfer never holds up small messages.
-- **Info.** `GET /kt/sfu` tells clients the SFU id, so apps only configure the relay's domain.
+- **Info.** `GET /kt/sfu` tells clients the SFU id, so apps only configure the relay's domain, and the protocol version, so an app older than the relay can tell its user to update.
 
 Peers choose per message between **mesh** delivery (their own iroh connections, which start on this relay and go direct when hole punching works) and **SFU** delivery (one upload, fanned out here). The SFU never needs to read a payload.
 
@@ -212,7 +212,7 @@ cargo test
 - **Room lifecycle:** roster, follow, presence, a late follower's roster, unfollow, disconnect, and refusing LISTEN for a topic the client doesn't follow.
 - **Publish fan-out:** every other member gets one DELIVER, the sender gets none, other topics stay quiet, and a publish from outside the room is refused.
 - **Datagram fan-out** to the room's other listening members.
-- **Info endpoint:** `/kt/sfu` names the SFU, relay, ALPN and QAD port and `fetch_info` reads it back; `/kt/hub` and other paths are 404; idle clients don't block it.
+- **Info endpoint:** `/kt/sfu` names the SFU, relay, protocol version, ALPN and QAD port and `fetch_info` reads it back; `/kt/hub` and other paths are 404; idle clients don't block it.
 - **Slot ownership across a reconnect.**
 - **Relay-only peers communicate through the embedded relay.**
 - **Direct upgrade:** peers dialed with only the relay URL upgrade to a direct path.
@@ -273,7 +273,28 @@ The quadlet sets `AutoUpdate=registry` and `podman-auto-update.timer` is enabled
 
 **Merging `sfu/3` to `main` deploys it:** CI publishes `latest`, the host picks it up by itself, and every client still on `sfu/2` loses the SFU. Merge only when all clients speak `sfu/3`.
 
-The deployed build speaks `keeptalking/sfu/2` (since 2026-10-02 17:54 UTC; the previous `sfu/1` image is tagged `localhost/keeptalking-sfu-iroh:sfu-v1` for rollback). There is one protocol version: `/kt/sfu` reports `"alpn":"keeptalking/sfu/2"`, and a client built for another version (including `kt-probe --info`) refuses the SFU instead of failing mid-handshake. The quadlet is unchanged: same ports, flags and key, so the SFU id stays `1efb5c51…`.
+**Changing the protocol:** raise `SFU_VERSION` and `SFU_ALPN` here and `KeepTalkingIrohSFUFrame.version` in the SDK together. Clients from `sfu/3` on compare `version` in `/kt/sfu` with their own, at launch and whenever the SFU refuses them, and say they're out of date when the relay's is higher. Older clients only lose the SFU.
+
+The deployed build speaks `keeptalking/sfu/2` (since 2026-10-02 17:54 UTC; the previous `sfu/1` image is tagged `localhost/keeptalking-sfu-iroh:sfu-v1` for rollback). There is one protocol version: `/kt/sfu` reports `"alpn":"keeptalking/sfu/2"` (and no `version`, which starts with `sfu/3`), and a client built for another version (including `kt-probe --info`) refuses the SFU instead of failing mid-handshake. The quadlet is unchanged: same ports, flags and key, so the SFU id stays `1efb5c51…`.
+
+### Beta
+
+`https://signal.rcex.live:8443` runs the `always-connected` branch next to the live relay, for builds that speak `sfu/3`. Set it as the relay in the app. It shares nothing with the live relay but the host, its certificate and the push secrets, so wake handles work on both.
+
+| Port | Purpose |
+|---|---|
+| 8443 TCP | relay and `/kt/sfu`, through `keeptalking-sfu-beta-proxy.service` (a Caddy of its own: reloading the live one drops every relay connection) |
+| 7843 UDP | QUIC address discovery |
+| 9703 UDP | SFU endpoint |
+
+The quadlet is `keeptalking-sfu-beta.container`, the image `localhost/keeptalking-sfu-iroh:beta`, built here and loaded by hand; it doesn't update itself:
+
+```sh
+git archive HEAD | docker build --platform linux/amd64 -t keeptalking-sfu-iroh:beta -
+docker save keeptalking-sfu-iroh:beta | gzip | ssh root@<signal host> 'gunzip | podman load &&
+  podman tag docker.io/library/keeptalking-sfu-iroh:beta localhost/keeptalking-sfu-iroh:beta &&
+  systemctl restart keeptalking-sfu-beta'
+```
 
 ## Next steps
 
