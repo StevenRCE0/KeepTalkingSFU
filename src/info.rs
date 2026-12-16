@@ -8,7 +8,7 @@
 //! Anything else is a 404. Hand-rolled on purpose: one route, no framework.
 //! [`fetch_info`] is the matching client (used by `kt-probe --info`).
 
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, RelayUrl, tls::CaTlsConfig};
@@ -39,10 +39,12 @@ pub fn sfu_info_json(sfu: &str, relay: &str, qad_port: Option<u16>) -> String {
     )
 }
 
-/// Serves `body` at `GET /kt/sfu`, forever. A failed accept (EMFILE,
+/// Serves `body` at `GET /kt/sfu`, forever. Everything else is a 404, or
+/// goes to the plain-HTTP relay at `relay`, so that one address serves both
+/// as the proxy does in production (`kt-sfu --dev-http`). A failed accept (EMFILE,
 /// ECONNABORTED, ...) is logged and retried after a short backoff, so the
 /// listener never dies while the process looks healthy.
-pub async fn serve(listener: TcpListener, body: String) {
+pub async fn serve(listener: TcpListener, body: String, relay: Option<SocketAddr>) {
     let mut backoff = ACCEPT_BACKOFF_MIN;
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -59,14 +61,18 @@ pub async fn serve(listener: TcpListener, body: String) {
         };
         let body = body.clone();
         tokio::spawn(async move {
-            if let Err(err) = respond(stream, &body).await {
+            if let Err(err) = respond(stream, &body, relay).await {
                 debug!(%peer, "info request failed: {err}");
             }
         });
     }
 }
 
-async fn respond(mut stream: TcpStream, body: &str) -> std::io::Result<()> {
+async fn respond(
+    mut stream: TcpStream,
+    body: &str,
+    relay: Option<SocketAddr>,
+) -> std::io::Result<()> {
     let mut buf = vec![0u8; 4096];
     let mut filled = 0;
     // Read until the end of the request head (or give up at 4 KiB or
@@ -99,6 +105,11 @@ async fn respond(mut stream: TcpStream, body: &str) -> std::io::Result<()> {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             body.len()
         )
+    } else if let Some(relay) = relay {
+        let mut upstream = TcpStream::connect(relay).await?;
+        upstream.write_all(&buf[..filled]).await?;
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+        return Ok(());
     } else {
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
     };

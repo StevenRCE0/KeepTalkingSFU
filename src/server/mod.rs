@@ -97,14 +97,18 @@ const QUIC_SEND_WINDOW_HEADROOM: usize = 8 * MIB;
 const QUIC_DATAGRAM_RECEIVE_BUFFER: usize = 512 * 1024;
 
 pub struct SfuConfig {
-    /// Plain-HTTP listener (captive-portal probes; everything when TLS is off).
+    /// Plain-HTTP listener (captive-portal probes; everything without
+    /// `cert`).
     pub relay_http_bind: SocketAddr,
-    /// HTTPS listener serving `/relay`.
+    /// HTTPS listener serving `/relay`. Unused without `cert`.
     pub relay_https_bind: SocketAddr,
-    /// QUIC address-discovery listener. `None` disables QAD.
+    /// QUIC address-discovery listener. `None` disables QAD, and so does a
+    /// missing `cert`, which it needs.
     pub relay_quic_bind: Option<SocketAddr>,
-    pub cert: CertConfig,
-    /// URL clients use for the relay. Defaults to `https://<https addr>`,
+    /// `None` serves the relay over plain HTTP, for local development with
+    /// clients that can only trust public certificates.
+    pub cert: Option<CertConfig>,
+    /// URL clients use for the relay. Defaults to the relay's own listener,
     /// which only makes sense for local development.
     pub public_relay_url: Option<RelayUrl>,
     /// QAD port clients use. Defaults to the bound QUIC port.
@@ -144,7 +148,10 @@ struct Shared {
 impl Sfu {
     pub async fn spawn(config: SfuConfig) -> Result<Self> {
         let mut relay = RelayConfig::new(config.relay_http_bind);
-        relay.tls = Some(TlsConfig::new(config.relay_https_bind, config.cert));
+        let secure = config.cert.is_some();
+        relay.tls = config
+            .cert
+            .map(|cert| TlsConfig::new(config.relay_https_bind, cert));
         relay.key_cache_capacity = Some(4096);
         if let Some(limit) = config.relay_rate_limit {
             let mut client_rx = ClientRateLimit::new(limit.bytes_per_second);
@@ -153,17 +160,23 @@ impl Sfu {
         }
         let mut server = ServerConfig::default();
         server.relay = Some(relay);
-        server.quic = config.relay_quic_bind.map(QuicConfig::new);
+        server.quic = config
+            .relay_quic_bind
+            .filter(|_| secure)
+            .map(QuicConfig::new);
         let relay = RelayServer::spawn(server)
             .await
             .map_err(|err| anyhow!("relay: {err:?}"))?;
 
         let relay_url = match config.public_relay_url {
             Some(url) => url,
-            None => {
-                let addr = relay.https_addr().context("relay has no https listener")?;
-                format!("https://{addr}").parse()?
-            }
+            None => match relay.https_addr() {
+                Some(addr) => format!("https://{addr}").parse()?,
+                None => {
+                    let addr = relay.http_addr().context("relay has no listener")?;
+                    format!("http://{addr}").parse()?
+                }
+            },
         };
         let quic_port = config
             .public_quic_port
@@ -238,6 +251,10 @@ impl Sfu {
 
     pub fn relay_https_addr(&self) -> Option<SocketAddr> {
         self.relay.https_addr()
+    }
+
+    pub fn relay_http_addr(&self) -> Option<SocketAddr> {
+        self.relay.http_addr()
     }
 
     pub fn relay_quic_addr(&self) -> Option<SocketAddr> {

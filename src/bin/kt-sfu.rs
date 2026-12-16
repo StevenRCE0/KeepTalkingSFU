@@ -38,17 +38,29 @@ struct Args {
     no_qad: bool,
 
     /// PEM certificate chain (reloaded periodically).
-    #[arg(long, env = "KT_SFU_TLS_CERT", required_unless_present = "dev")]
+    #[arg(long, env = "KT_SFU_TLS_CERT", required_unless_present_any = ["dev", "dev_http"])]
     tls_cert: Option<PathBuf>,
 
     /// PEM private key (reloaded periodically).
-    #[arg(long, env = "KT_SFU_TLS_KEY", required_unless_present = "dev")]
+    #[arg(long, env = "KT_SFU_TLS_KEY", required_unless_present_any = ["dev", "dev_http"])]
     tls_key: Option<PathBuf>,
 
     /// Local development: generate a self-signed certificate and write it
     /// to --dev-cert-out for probes to trust.
     #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
     dev: bool,
+
+    /// Local development with the apps, which only trust public
+    /// certificates: serve the relay over plain HTTP, without QUIC address
+    /// discovery. --info-bind then serves both the relay and /kt/sfu; give
+    /// the apps its address as their relay, and pass it as
+    /// --public-relay-url.
+    #[arg(
+        long,
+        conflicts_with_all = ["tls_cert", "tls_key", "dev"],
+        requires_all = ["info_bind", "public_relay_url"]
+    )]
+    dev_http: bool,
 
     /// Where --dev writes the generated certificate.
     #[arg(long, default_value = "kt-sfu-dev-cert.pem")]
@@ -164,12 +176,14 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("writing {}", args.dev_cert_out.display()))?;
         info!(path = %args.dev_cert_out.display(), "wrote self-signed dev certificate");
-        (dev.cert_config()?, Some(dev.ca()))
+        (Some(dev.cert_config()?), Some(dev.ca()))
+    } else if args.dev_http {
+        (None, None)
     } else {
         let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) else {
             bail!("--tls-cert and --tls-key are required without --dev");
         };
-        (reloading_cert(cert, key).await?, None)
+        (Some(reloading_cert(cert, key).await?), None)
     };
 
     let mut sfu = Sfu::spawn(SfuConfig {
@@ -236,7 +250,8 @@ async fn main() -> Result<()> {
                 String::new()
             }
         );
-        tokio::spawn(info::serve(listener, body));
+        let relay = args.dev_http.then(|| sfu.relay_http_addr()).flatten();
+        tokio::spawn(info::serve(listener, body, relay));
     }
 
     let stats = sfu.stats_handle();

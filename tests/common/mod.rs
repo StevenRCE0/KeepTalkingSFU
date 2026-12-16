@@ -56,7 +56,7 @@ impl Harness {
             relay_http_bind: local(0),
             relay_https_bind: local(0),
             relay_quic_bind: Some(local(0)),
-            cert: dev.cert_config().unwrap(),
+            cert: Some(dev.cert_config().unwrap()),
             public_relay_url: None,
             public_quic_port: None,
             relay_rate_limit: Some(RelayRateLimit::default()),

@@ -10,8 +10,10 @@ use bytes::Bytes;
 use common::*;
 use iroh::{Endpoint, EndpointAddr, endpoint::Connection};
 use keeptalking_sfu::{
+    client::{ClientOptions, SfuClient, bind_client},
     info,
     proto::{Lane, Member},
+    server::{Limits, Sfu, SfuConfig},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -244,7 +246,7 @@ async fn info_endpoint_serves_sfu_id() {
         h.sfu.relay_url().as_str(),
         Some(7842),
     );
-    tokio::spawn(info::serve(listener, body));
+    tokio::spawn(info::serve(listener, body, None));
 
     let get = |path: &'static str| async move {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -278,6 +280,63 @@ async fn info_endpoint_serves_sfu_id() {
     assert!(info::fetch_info(&old, None).await.is_err());
 }
 
+/// Without a certificate the relay speaks plain HTTP, and one address serves
+/// it together with the info route, as `kt-sfu --dev-http` sets up for the
+/// apps: a client that knows only that address gets a room and a relayed
+/// peer.
+#[tokio::test]
+async fn one_plain_http_address_serves_relay_and_info() {
+    let local = |port| (Ipv4Addr::LOCALHOST, port).into();
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url: url::Url = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let front = iroh::RelayUrl::from(url.clone());
+    let sfu = Sfu::spawn(SfuConfig {
+        relay_http_bind: local(0),
+        relay_https_bind: local(0),
+        relay_quic_bind: Some(local(0)),
+        cert: None,
+        public_relay_url: Some(front.clone()),
+        public_quic_port: None,
+        relay_rate_limit: None,
+        sfu_bind: vec![local(0)],
+        sfu_secret: iroh::SecretKey::generate(),
+        sfu_ca: None,
+        limits: Limits::default(),
+        wake: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(sfu.relay_quic_addr(), None);
+    let body = info::sfu_info_json(&sfu.sfu_id().to_string(), front.as_str(), None);
+    tokio::spawn(info::serve(listener, body, sfu.relay_http_addr()));
+
+    let info = info::fetch_info(&url.join("kt/sfu").unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!((info.sfu, &info.relay), (sfu.sfu_id(), &front));
+    let bind = || {
+        bind_client(ClientOptions {
+            relay_map: front.clone().into(),
+            ca: None,
+            alpns: vec![TEST_ALPN.to_vec()],
+            secret_key: None,
+            relay_only: true,
+            transport: None,
+        })
+    };
+    let (ea, eb) = (bind().await.unwrap(), bind().await.unwrap());
+    let topic = random_topic();
+    let addr = EndpointAddr::new(info.sfu).with_relay_url(info.relay);
+    let (a, mut ra) = SfuClient::connect(&ea, addr).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
+    assert_eq!(next(&mut ra).await, roster(topic, vec![]));
+    echo_roundtrip(&dial(&front, &ea, &eb).await).await;
+}
+
 /// A client that connects and never sends a request does not hold the
 /// listener up for anyone else.
 #[tokio::test]
@@ -286,7 +345,7 @@ async fn info_endpoint_survives_idle_clients() {
         .await
         .unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(info::serve(listener, "{}".into()));
+    tokio::spawn(info::serve(listener, "{}".into(), None));
     let _idle: Vec<_> = idle_connections(addr, 20).await;
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream
@@ -315,7 +374,7 @@ async fn idle_connections(addr: std::net::SocketAddr, count: usize) -> Vec<tokio
 async fn relay_carries_peer_traffic() {
     let h = Harness::start().await;
     let (ea, eb) = (h.endpoint(true).await, h.endpoint(true).await);
-    let conn = dial(&h, &ea, &eb).await;
+    let conn = dial(h.sfu.relay_url(), &ea, &eb).await;
     echo_roundtrip(&conn).await;
     let selected = conn
         .paths()
@@ -335,7 +394,7 @@ async fn relay_carries_peer_traffic() {
 async fn peers_upgrade_to_direct() {
     let h = Harness::start().await;
     let (ea, eb) = (h.endpoint(false).await, h.endpoint(false).await);
-    let conn = dial(&h, &ea, &eb).await;
+    let conn = dial(h.sfu.relay_url(), &ea, &eb).await;
     echo_roundtrip(&conn).await;
     let direct = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -352,7 +411,7 @@ async fn peers_upgrade_to_direct() {
 
 /// `from` dials `to` knowing only its id and the relay URL, the same
 /// information a peer gets from a presence blob. `to` echoes every stream.
-async fn dial(h: &Harness, from: &Endpoint, to: &Endpoint) -> Connection {
+async fn dial(relay: &iroh::RelayUrl, from: &Endpoint, to: &Endpoint) -> Connection {
     let acceptor = to.clone();
     tokio::spawn(async move {
         let conn = acceptor.accept().await.unwrap().await.unwrap();
@@ -367,7 +426,7 @@ async fn dial(h: &Harness, from: &Endpoint, to: &Endpoint) -> Connection {
             });
         }
     });
-    let addr = EndpointAddr::new(to.id()).with_relay_url(h.sfu.relay_url().clone());
+    let addr = EndpointAddr::new(to.id()).with_relay_url(relay.clone());
     tokio::time::timeout(WAIT, from.connect(addr, TEST_ALPN))
         .await
         .unwrap()

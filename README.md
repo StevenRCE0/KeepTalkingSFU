@@ -184,6 +184,22 @@ Useful flags:
 - `--relay-only` drops IP transports, so that probe's connections stay on the relay.
 - `--paths` logs every path iroh opens and closes, not just the selected one.
 
+### With the apps
+
+The apps only trust public certificates, so `--dev`'s self-signed one doesn't work for them. `--dev-http` serves the relay over plain HTTP instead, and puts it on the same address as `/kt/sfu`, as the proxy does in production:
+
+```bash
+IP=$(ipconfig getifaddr en0)
+cargo run --release --bin kt-sfu -- --dev-http \
+  --relay-http-bind 127.0.0.1:18080 --info-bind 0.0.0.0:18090 \
+  --public-relay-url http://$IP:18090 --sfu-bind 0.0.0.0:19702 \
+  --sfu-key kt-sfu-local.key
+```
+
+Set `http://<that ip>:18090` as the relay in each app on the same network; they look the SFU id up themselves. There is no QUIC address discovery in this mode. Development only: relay traffic is still end-to-end encrypted QUIC, but anyone on the network can change what `/kt/sfu` answers.
+
+### Probing across machines
+
 To test across machines, add `--dev-host <lan ip or name>` to the server so the dev certificate covers it, and use that host in `--relay`.
 
 ## Tests
