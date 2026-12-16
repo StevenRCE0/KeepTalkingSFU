@@ -23,21 +23,18 @@ use keeptalking_sfu::{
 };
 use tokio::sync::mpsc;
 
-/// `a` and `b` (reference clients) subscribed to one topic, both past their
-/// snapshot, `a` past b's JOINED.
+/// `a` and `b` (reference clients) in one room, both past their
+/// roster, `a` past b's ONLINE.
 async fn pair(h: &Harness) -> (Topic, [(SfuClient, Inbox); 2], [iroh::Endpoint; 2]) {
     let topic = random_topic();
     let (ea, eb) = (h.endpoint(false).await, h.endpoint(false).await);
     let (a, mut ra) = h.direct_client(&ea).await;
     let (b, mut rb) = h.direct_client(&eb).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rb).await;
-    assert_eq!(
-        next(&mut ra).await,
-        ServerFrame::Joined { topic, id: eb.id() }
-    );
+    assert_eq!(next(&mut ra).await, online(eb.id(), topic, Bytes::new()));
     (topic, [(a, ra), (b, rb)], [ea, eb])
 }
 
@@ -85,10 +82,10 @@ async fn sfu_opens_one_stream_per_lane_and_per_bulk_delivery() {
     let topic = random_topic();
     let (er, ea) = (h.endpoint(false).await, h.endpoint(false).await);
     let mut receiver = h.raw(&er).await;
-    receiver.send(ClientFrame::Subscribe { topic }).await;
-    assert_eq!(receiver.next().await, snapshot(topic, vec![]));
+    receiver.send(follow(topic, Bytes::new())).await;
+    assert_eq!(receiver.next().await, roster(topic, vec![]));
     let (a, mut ra) = h.direct_client(&ea).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
 
     for i in 0..3u8 {
@@ -149,10 +146,10 @@ async fn directed_publish_reaches_only_the_recipient() {
     let (topic, [(a, mut ra), (_b, mut rb)], [_ea, eb]) = pair(&h).await;
     let ec = h.endpoint(false).await;
     let (c, mut rc) = h.direct_client(&ec).await;
-    c.subscribe(topic).await.unwrap();
+    c.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rc).await;
-    next(&mut ra).await; // joined c
-    next(&mut rb).await; // joined c
+    next(&mut ra).await; // online c
+    next(&mut rb).await; // online c
 
     for lane in Lane::ALL {
         a.publish_to(lane, topic, eb.id(), Bytes::from_static(b"for b"))
@@ -176,7 +173,7 @@ async fn directed_publish_needs_a_member_recipient() {
     let ed = h.endpoint(false).await;
     let (d, mut rd) = h.direct_client(&ed).await;
     let elsewhere = random_topic();
-    d.subscribe(elsewhere).await.unwrap();
+    d.follow([(elsewhere, Bytes::new())]).await.unwrap();
     next(&mut rd).await;
 
     let stranger = iroh::SecretKey::generate().public();
@@ -204,12 +201,12 @@ async fn publish_on_the_session_stream_is_refused() {
     let topic = random_topic();
     let (er, eb) = (h.endpoint(false).await, h.endpoint(false).await);
     let (b, mut rb) = h.direct_client(&eb).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rb).await;
     let mut raw = h.raw(&er).await;
-    raw.send(ClientFrame::Subscribe { topic }).await;
-    assert!(matches!(raw.next().await, ServerFrame::Snapshot { .. }));
-    next(&mut rb).await; // joined
+    raw.send(follow(topic, Bytes::new())).await;
+    assert!(matches!(raw.next().await, ServerFrame::Roster { .. }));
+    next(&mut rb).await; // online
 
     raw.send(ClientFrame::Publish {
         topic,
@@ -242,17 +239,17 @@ async fn publish_on_the_session_stream_is_refused() {
     );
 }
 
-/// A raw publisher subscribed to a room with reference client `b`.
+/// A raw publisher in a room with reference client `b`.
 async fn raw_publisher(h: &Harness) -> (Topic, Raw, SfuClient, Inbox, Vec<iroh::Endpoint>) {
     let topic = random_topic();
     let (er, eb) = (h.endpoint(false).await, h.endpoint(false).await);
     let (b, mut rb) = h.direct_client(&eb).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rb).await;
     let mut raw = h.raw(&er).await;
-    raw.send(ClientFrame::Subscribe { topic }).await;
-    assert!(matches!(raw.next().await, ServerFrame::Snapshot { .. }));
-    next(&mut rb).await; // joined
+    raw.send(follow(topic, Bytes::new())).await;
+    assert!(matches!(raw.next().await, ServerFrame::Roster { .. }));
+    next(&mut rb).await; // online
     (topic, raw, b, rb, vec![er, eb])
 }
 
@@ -352,9 +349,7 @@ async fn malformed_lane_frames() {
     write_frames(
         &mut control,
         &[
-            ClientFrame::Subscribe {
-                topic: random_topic(),
-            },
+            follow(random_topic(), Bytes::new()),
             ClientFrame::Publish {
                 topic,
                 payload: bytes(2),
@@ -381,10 +376,16 @@ async fn malformed_lane_frames() {
     bulk.write_all(&[0, 0, 0, 4, 0x7E, 1, 2, 3]).await.unwrap();
     assert_eq!(stopped(&bulk).await, u64::from(stream_error::MALFORMED));
     let mut bulk = raw.open_stream(Lane::Bulk.byte()).await;
-    write_frames(&mut bulk, &[ClientFrame::Unsubscribe { topic }]).await;
+    write_frames(
+        &mut bulk,
+        &[ClientFrame::Unfollow {
+            topics: vec![topic],
+        }],
+    )
+    .await;
     assert_eq!(stopped(&bulk).await, u64::from(stream_error::MALFORMED));
     assert_quiet(&mut rb).await;
-    // Still subscribed: the UNSUBSCRIBE on the bulk stream did nothing.
+    // Still in the room: the UNFOLLOW on the bulk stream did nothing.
     assert_eq!(h.sfu.members(topic).len(), 2);
     let stats = h.sfu.stats().snapshot();
     assert_eq!((stats.malformed, stats.bulk_stopped), (4, 2));
@@ -450,11 +451,11 @@ async fn slow_bulk_consumer_gets_drops_not_disconnected() {
     let topic = random_topic();
     let (es, ea) = (slow_reader_endpoint(&h).await, h.endpoint(false).await);
     let mut slow = h.raw(&es).await;
-    slow.send(ClientFrame::Subscribe { topic }).await;
+    slow.send(follow(topic, Bytes::new())).await;
     slow.next().await;
     let mut lanes = sink(&slow);
     let (a, mut ra) = h.direct_client(&ea).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
 
     // 16 × 256 KiB against a 1 MiB budget: three fit on streams the
@@ -511,11 +512,11 @@ async fn stalled_bulk_stream_is_reset() {
     let topic = random_topic();
     let (es, ea) = (slow_reader_endpoint(&h).await, h.endpoint(false).await);
     let mut slow = h.raw(&es).await;
-    slow.send(ClientFrame::Subscribe { topic }).await;
+    slow.send(follow(topic, Bytes::new())).await;
     slow.next().await;
     let mut lanes = sink(&slow);
     let (a, mut ra) = h.direct_client(&ea).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
 
     a.publish(Lane::Bulk, topic, bytes(256 * 1024))
@@ -558,7 +559,7 @@ async fn interactive_is_not_delayed_behind_bulk() {
     let topic = random_topic();
     let (er, ea) = (slow_reader_endpoint(&h).await, h.endpoint(false).await);
     let mut receiver = h.raw(&er).await;
-    receiver.send(ClientFrame::Subscribe { topic }).await;
+    receiver.send(follow(topic, Bytes::new())).await;
     receiver.next().await;
 
     // Each bulk stream is read at ~400 KB/s (~1.6 MB/s for all four);
@@ -591,7 +592,7 @@ async fn interactive_is_not_delayed_behind_bulk() {
         }
     });
     let (a, mut ra) = h.direct_client(&ea).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
 
     for _ in 0..BULK {

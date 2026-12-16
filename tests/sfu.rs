@@ -11,7 +11,7 @@ use common::*;
 use iroh::{Endpoint, EndpointAddr, endpoint::Connection};
 use keeptalking_sfu::{
     info,
-    proto::{Lane, Member, ServerFrame},
+    proto::{Lane, Member},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -26,14 +26,14 @@ async fn room_lifecycle() {
     );
 
     let (a, mut ra) = h.sfu_client(&ea).await;
-    a.subscribe(topic).await.unwrap();
-    assert_eq!(next(&mut ra).await, snapshot(topic, vec![]));
+    a.follow([(topic, Bytes::new())]).await.unwrap();
+    assert_eq!(next(&mut ra).await, roster(topic, vec![]));
 
     let (b, mut rb) = h.sfu_client(&eb).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     assert_eq!(
         next(&mut rb).await,
-        snapshot(
+        roster(
             topic,
             vec![Member {
                 id: ea.id(),
@@ -41,40 +41,27 @@ async fn room_lifecycle() {
             }]
         )
     );
-    assert_eq!(
-        next(&mut ra).await,
-        ServerFrame::Joined { topic, id: eb.id() }
-    );
+    assert_eq!(next(&mut ra).await, online(eb.id(), topic, Bytes::new()));
 
-    a.announce(topic, Bytes::from_static(b"sealed-a"))
+    a.follow([(topic, Bytes::from_static(b"sealed-a"))])
         .await
         .unwrap();
     assert_eq!(
         next(&mut rb).await,
-        ServerFrame::Presence {
-            topic,
-            id: ea.id(),
-            blob: Bytes::from_static(b"sealed-a")
-        }
+        online(ea.id(), topic, Bytes::from_static(b"sealed-a"))
     );
-    b.announce(topic, Bytes::from_static(b"sealed-b"))
+    b.follow([(topic, Bytes::from_static(b"sealed-b"))])
         .await
         .unwrap();
     assert_eq!(
         next(&mut ra).await,
-        ServerFrame::Presence {
-            topic,
-            id: eb.id(),
-            blob: Bytes::from_static(b"sealed-b")
-        }
+        online(eb.id(), topic, Bytes::from_static(b"sealed-b"))
     );
 
-    // A late joiner gets everyone's latest presence in its snapshot.
+    // A late joiner gets everyone's latest presence in its roster.
     let (c, mut rc) = h.sfu_client(&ec).await;
-    c.subscribe(topic).await.unwrap();
-    let ServerFrame::Snapshot { members, .. } = next(&mut rc).await else {
-        panic!("expected snapshot")
-    };
+    c.follow([(topic, Bytes::new())]).await.unwrap();
+    let members = roster_members(next(&mut rc).await);
     assert_eq!(
         sorted(members),
         sorted(vec![
@@ -88,39 +75,22 @@ async fn room_lifecycle() {
             },
         ])
     );
-    assert_eq!(
-        next(&mut ra).await,
-        ServerFrame::Joined { topic, id: ec.id() }
-    );
-    assert_eq!(
-        next(&mut rb).await,
-        ServerFrame::Joined { topic, id: ec.id() }
-    );
+    assert_eq!(next(&mut ra).await, online(ec.id(), topic, Bytes::new()));
+    assert_eq!(next(&mut rb).await, online(ec.id(), topic, Bytes::new()));
 
     // Explicit leave.
-    c.unsubscribe(topic).await.unwrap();
-    assert_eq!(
-        next(&mut ra).await,
-        ServerFrame::Left { topic, id: ec.id() }
-    );
-    assert_eq!(
-        next(&mut rb).await,
-        ServerFrame::Left { topic, id: ec.id() }
-    );
+    c.unfollow([topic]).await.unwrap();
+    assert_eq!(next(&mut ra).await, offline(ec.id(), topic));
+    assert_eq!(next(&mut rb).await, offline(ec.id(), topic));
 
-    // Announcing to a topic you are not subscribed to is refused, not forwarded.
-    c.announce(topic, Bytes::from_static(b"nope"))
-        .await
-        .unwrap();
+    // Listening to a room you do not follow is refused.
+    c.listen(topic, true).await.unwrap();
     assert_eq!(next(&mut rc).await, error(topic, "not subscribed"));
     assert_quiet(&mut ra).await;
 
-    // Dropping the connection leaves every subscribed room.
+    // Dropping the connection leaves every followed room.
     b.close();
-    assert_eq!(
-        next(&mut ra).await,
-        ServerFrame::Left { topic, id: eb.id() }
-    );
+    assert_eq!(next(&mut ra).await, offline(eb.id(), topic));
     assert_eq!(h.sfu.members(topic), vec![ea.id()]);
 }
 
@@ -131,26 +101,20 @@ async fn newer_connection_owns_the_slot() {
     let (ea, eb) = (h.endpoint(false).await, h.endpoint(false).await);
 
     let (watcher, mut rw) = h.sfu_client(&eb).await;
-    watcher.subscribe(topic).await.unwrap();
-    next(&mut rw).await; // snapshot
+    watcher.follow([(topic, Bytes::new())]).await.unwrap();
+    next(&mut rw).await; // roster
 
     let (old, mut ro) = h.sfu_client(&ea).await;
-    old.subscribe(topic).await.unwrap();
+    old.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ro).await;
-    assert_eq!(
-        next(&mut rw).await,
-        ServerFrame::Joined { topic, id: ea.id() }
-    );
+    assert_eq!(next(&mut rw).await, online(ea.id(), topic, Bytes::new()));
 
     // Same endpoint reconnects (e.g. after a network change) before the old
     // connection has timed out.
     let (new, mut rn) = h.sfu_client(&ea).await;
-    new.subscribe(topic).await.unwrap();
+    new.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rn).await;
-    assert_eq!(
-        next(&mut rw).await,
-        ServerFrame::Joined { topic, id: ea.id() }
-    );
+    assert_eq!(next(&mut rw).await, online(ea.id(), topic, Bytes::new()));
 
     // The stale connection going away must not evict the live one.
     old.close();
@@ -160,16 +124,12 @@ async fn newer_connection_owns_the_slot() {
         sorted_ids(vec![ea.id(), eb.id()])
     );
 
-    new.announce(topic, Bytes::from_static(b"still-here"))
+    new.follow([(topic, Bytes::from_static(b"still-here"))])
         .await
         .unwrap();
     assert_eq!(
         next(&mut rw).await,
-        ServerFrame::Presence {
-            topic,
-            id: ea.id(),
-            blob: Bytes::from_static(b"still-here")
-        }
+        online(ea.id(), topic, Bytes::from_static(b"still-here"))
     );
 }
 
@@ -178,8 +138,8 @@ fn sorted_ids(mut ids: Vec<iroh::EndpointId>) -> Vec<iroh::EndpointId> {
     ids
 }
 
-/// A publish reaches every other subscriber once and never echoes back;
-/// publishing to a topic you are not subscribed to is refused.
+/// A publish reaches every other member once and never echoes back;
+/// publishing to a topic you do not follow is refused.
 #[tokio::test]
 async fn publish_fans_out_to_the_room() {
     let h = Harness::start().await;
@@ -196,12 +156,12 @@ async fn publish_fans_out_to_the_room() {
     let (c, mut rc) = h.sfu_client(&ec).await;
     let (d, mut rd) = h.sfu_client(&ed).await;
     for (client, rx) in [(&a, &mut ra), (&b, &mut rb), (&c, &mut rc)] {
-        client.subscribe(topic).await.unwrap();
-        next(rx).await; // snapshot
+        client.follow([(topic, Bytes::new())]).await.unwrap();
+        next(rx).await; // roster
     }
-    d.subscribe(other_topic).await.unwrap();
+    d.follow([(other_topic, Bytes::new())]).await.unwrap();
     next(&mut rd).await;
-    // Drain the JOINED notifications.
+    // Drain the ONLINE notifications.
     next(&mut ra).await;
     next(&mut ra).await;
     next(&mut rb).await;
@@ -230,7 +190,7 @@ async fn publish_fans_out_to_the_room() {
     assert_quiet(&mut rb).await;
 }
 
-/// Datagrams sent to the SFU reach the topic's other subscribers.
+/// Datagrams sent to the SFU reach the topic's other listening members.
 #[tokio::test]
 async fn datagrams_fan_out_to_the_room() {
     let h = Harness::start().await;
@@ -244,9 +204,11 @@ async fn datagrams_fan_out_to_the_room() {
     let (b, mut rb) = h.sfu_client(&eb).await;
     let (c, mut rc) = h.sfu_client(&ec).await;
     for (client, rx) in [(&a, &mut ra), (&b, &mut rb), (&c, &mut rc)] {
-        client.subscribe(topic).await.unwrap();
+        client.follow([(topic, Bytes::new())]).await.unwrap();
         next(rx).await;
     }
+    b.listen(topic, true).await.unwrap();
+    c.listen(topic, true).await.unwrap();
     // Datagrams are best effort: keep sending until both peers saw one.
     let got = tokio::time::timeout(WAIT, async {
         let (mut b_got, mut c_got) = (false, false);
@@ -300,7 +262,7 @@ async fn info_endpoint_serves_sfu_id() {
         ok.contains(&format!(r#""sfu":"{}""#, h.sfu.sfu_id())),
         "{ok}"
     );
-    assert!(ok.contains(r#""alpn":"keeptalking/sfu/2""#), "{ok}");
+    assert!(ok.contains(r#""alpn":"keeptalking/sfu/3""#), "{ok}");
     assert!(ok.contains(r#""qad_port":7842"#), "{ok}");
     assert!(get("/other").await.starts_with("HTTP/1.1 404"));
     // The pre-rename path is gone.

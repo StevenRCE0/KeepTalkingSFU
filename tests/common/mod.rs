@@ -6,12 +6,15 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream},
 };
 use keeptalking_sfu::{
     client::{ClientOptions, Delivery, Inbox, SfuClient, bind_client},
-    proto::{ClientFrame, Lane, Member, SFU_ALPN, ServerFrame, Topic, read_frame},
+    proto::{
+        ClientFrame, Lane, Member, RoomPresence, RoomRoster, SFU_ALPN, ServerFrame, Topic,
+        read_frame,
+    },
     server::{Limits, Rate, RelayRateLimit, Sfu, SfuConfig},
     tls::DevCert,
     wake::WakeConfig,
@@ -144,7 +147,7 @@ impl Raw {
         self.send_bytes(&bytes).await;
     }
 
-    /// The next session frame, decoded, without merging snapshot chunks.
+    /// The next session frame, decoded, without completing split rosters.
     pub async fn next(&mut self) -> ServerFrame {
         read_server_frame(&mut self.recv).await
     }
@@ -226,6 +229,14 @@ pub async fn delivery(inbox: &mut Inbox) -> Delivery {
         .expect("closed")
 }
 
+/// Waits until the SFU has applied everything `client` sent on its session
+/// stream: the roster of one more room can only follow it.
+pub async fn applied(client: &SfuClient, inbox: &mut Inbox) {
+    let marker = random_topic();
+    client.follow([(marker, Bytes::new())]).await.unwrap();
+    assert_eq!(next(inbox).await, roster(marker, vec![]));
+}
+
 /// Neither a session frame nor a delivery arrives for a while.
 pub async fn assert_quiet(inbox: &mut Inbox) {
     // A closed channel disables its branch; only the timer ends the wait.
@@ -257,11 +268,56 @@ pub fn sorted(mut members: Vec<Member>) -> Vec<Member> {
     members
 }
 
-pub fn snapshot(topic: Topic, members: Vec<Member>) -> ServerFrame {
-    ServerFrame::Snapshot {
+/// A FOLLOW of one room.
+pub fn follow(topic: Topic, blob: impl Into<Bytes>) -> ClientFrame {
+    ClientFrame::Follow {
+        rooms: vec![presence(topic, blob)],
+    }
+}
+
+pub fn presence(topic: Topic, blob: impl Into<Bytes>) -> RoomPresence {
+    RoomPresence {
         topic,
+        blob: blob.into(),
+    }
+}
+
+pub fn member(id: EndpointId, blob: impl Into<Bytes>) -> Member {
+    Member {
+        id,
+        blob: blob.into(),
+    }
+}
+
+/// A ROSTER of one room.
+pub fn roster(topic: Topic, members: Vec<Member>) -> ServerFrame {
+    ServerFrame::Roster {
         more: false,
-        members,
+        rooms: vec![RoomRoster { topic, members }],
+    }
+}
+
+/// The members of the one room a ROSTER is expected to be about.
+pub fn roster_members(frame: ServerFrame) -> Vec<Member> {
+    match frame {
+        ServerFrame::Roster { mut rooms, .. } if rooms.len() == 1 => rooms.remove(0).members,
+        other => panic!("expected a roster of one room, got {other:?}"),
+    }
+}
+
+/// An ONLINE about one room.
+pub fn online(id: EndpointId, topic: Topic, blob: impl Into<Bytes>) -> ServerFrame {
+    ServerFrame::Online {
+        id,
+        rooms: vec![presence(topic, blob)],
+    }
+}
+
+/// An OFFLINE about one room.
+pub fn offline(id: EndpointId, topic: Topic) -> ServerFrame {
+    ServerFrame::Offline {
+        id,
+        topics: vec![topic],
     }
 }
 

@@ -34,7 +34,7 @@ pub struct Stats {
     /// Client bulk streams stopped for data after their frame or a
     /// malformed frame.
     pub bulk_stopped: AtomicU64,
-    /// PUBLISH/PUBLISH_TO/ANNOUNCE/SUBSCRIBE refused by a rate limit.
+    /// PUBLISH/PUBLISH_TO and FOLLOW entries refused by a rate limit.
     pub rate_limited: AtomicU64,
     /// Client frames skipped (or bulk streams stopped) for an unknown tag,
     /// a malformed body, or a frame on the wrong kind of stream.
@@ -42,7 +42,7 @@ pub struct Stats {
     pub datagrams_in: AtomicU64,
     pub datagrams_out: AtomicU64,
     /// Datagrams not forwarded: over the rate limit, malformed, or for a
-    /// topic the sender has not joined.
+    /// topic the sender does not follow.
     pub datagrams_dropped: AtomicU64,
 }
 

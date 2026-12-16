@@ -8,12 +8,9 @@
 //! lane streams, whose DELIVERs come out of [`Inbox::deliveries`] tagged
 //! with their lane.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,8 +27,8 @@ use tokio::{
 use tracing::debug;
 
 use crate::proto::{
-    ClientFrame, Lane, MAX_MEMBERS_PER_TOPIC, Member, SFU_ALPN, ServerFrame, Topic, datagram,
-    priority, read_frame, read_lane_byte, split_datagram, write_frame,
+    ClientFrame, Lane, MAX_MEMBERS_PER_TOPIC, RoomPresence, RoomRoster, SFU_ALPN, ServerFrame,
+    Topic, datagram, priority, read_frame, read_lane_byte, split_datagram, write_frame,
 };
 
 /// How a client endpoint is configured: our relay only, no DNS/DHT address
@@ -82,15 +79,15 @@ pub struct Delivery {
 /// What the SFU sends a client, by where it arrives. Both receivers close
 /// when the connection ends.
 pub struct Inbox {
-    /// Session-stream frames: SNAPSHOT (assembled from its chunks, `more ==
-    /// false`), JOINED, LEFT, PRESENCE and ERROR.
+    /// Session-stream frames: ROSTER (complete rooms only, `more == false`),
+    /// ONLINE, OFFLINE and ERROR.
     pub frames: mpsc::Receiver<ServerFrame>,
     /// DELIVERs from every SFU lane stream.
     pub deliveries: mpsc::Receiver<Delivery>,
 }
 
-/// A session with the SFU over one QUIC connection: subscriptions,
-/// presence, SFU-delivered publishes and datagrams.
+/// A session with the SFU over one QUIC connection: followed rooms and the
+/// presence in them, SFU-delivered publishes and datagrams.
 pub struct SfuClient {
     conn: Connection,
     session: Mutex<SendStream>,
@@ -103,7 +100,7 @@ pub struct SfuClient {
 impl SfuClient {
     /// Connects, opens the session stream and starts accepting the SFU's
     /// lane streams. The SFU only sees the session stream once a frame is
-    /// sent on it, so subscribe within its open timeout (10 s).
+    /// sent on it, so follow a room within its open timeout (10 s).
     pub async fn connect(endpoint: &Endpoint, sfu: EndpointAddr) -> Result<(Self, Inbox)> {
         let conn = endpoint
             .connect(sfu, SFU_ALPN)
@@ -127,21 +124,30 @@ impl SfuClient {
         ))
     }
 
-    pub async fn subscribe(&self, topic: Topic) -> Result<()> {
-        self.send_session(ClientFrame::Subscribe { topic }).await
+    /// Follows every listed room with the given presence, in one frame. For a
+    /// room already followed it replaces the presence; an unchanged one does
+    /// nothing, so the whole list can be sent again at any time.
+    pub async fn follow(&self, rooms: impl IntoIterator<Item = (Topic, Bytes)>) -> Result<()> {
+        let rooms = rooms
+            .into_iter()
+            .map(|(topic, blob)| RoomPresence { topic, blob })
+            .collect();
+        self.send_session(ClientFrame::Follow { rooms }).await
     }
 
-    pub async fn unsubscribe(&self, topic: Topic) -> Result<()> {
-        self.send_session(ClientFrame::Unsubscribe { topic }).await
+    pub async fn unfollow(&self, topics: impl IntoIterator<Item = Topic>) -> Result<()> {
+        let topics = topics.into_iter().collect();
+        self.send_session(ClientFrame::Unfollow { topics }).await
     }
 
-    pub async fn announce(&self, topic: Topic, blob: Bytes) -> Result<()> {
-        self.send_session(ClientFrame::Announce { topic, blob })
-            .await
+    /// Starts or stops the room's datagrams towards us. Off until asked for,
+    /// on every connection and after following the room anew.
+    pub async fn listen(&self, topic: Topic, on: bool) -> Result<()> {
+        self.send_session(ClientFrame::Listen { topic, on }).await
     }
 
-    /// Reliable fan-out on `lane` to every other subscriber of `topic`.
-    /// Publish only once the topic's SNAPSHOT has arrived: lane streams are
+    /// Reliable fan-out on `lane` to every other member of `topic`.
+    /// Publish only once the topic's ROSTER has arrived: lane streams are
     /// not ordered against the session stream.
     pub async fn publish(&self, lane: Lane, topic: Topic, payload: Bytes) -> Result<()> {
         self.send_lane(lane, ClientFrame::Publish { topic, payload })
@@ -149,7 +155,7 @@ impl SfuClient {
     }
 
     /// Reliable delivery on `lane` to `recipient` alone, which must be
-    /// another subscriber of `topic` (else `ERROR(topic, "no such
+    /// another member of `topic` (else `ERROR(topic, "no such
     /// recipient")`).
     pub async fn publish_to(
         &self,
@@ -169,7 +175,7 @@ impl SfuClient {
         .await
     }
 
-    /// Best-effort fan-out of one datagram to every other subscriber.
+    /// Best-effort fan-out of one datagram to every other listening member.
     pub fn send_datagram(&self, topic: &Topic, payload: &[u8]) -> Result<()> {
         self.conn
             .send_datagram(datagram(topic, payload))
@@ -250,15 +256,14 @@ impl SfuClient {
 
 /// Reads session frames into `tx` until the stream ends, the framing breaks
 /// or the receiver goes away. Unknown or malformed frames, and DELIVERs
-/// (which belong on lane streams), are skipped and counted in `skipped`;
-/// snapshot chunks are merged per topic and handed out once the chunk
-/// without MORE arrives.
+/// (which belong on lane streams), are skipped and counted in `skipped`. A
+/// room split across ROSTER chunks is handed out once it is complete.
 pub async fn pump_frames<R: AsyncRead + Unpin>(
     mut recv: R,
     tx: mpsc::Sender<ServerFrame>,
     skipped: Arc<AtomicU64>,
 ) {
-    let mut partial: HashMap<Topic, Vec<Member>> = HashMap::new();
+    let mut partial: Option<RoomRoster> = None;
     loop {
         let (tag, body) = match read_frame(&mut recv).await {
             Ok(Some(frame)) => frame,
@@ -269,27 +274,34 @@ pub async fn pump_frames<R: AsyncRead + Unpin>(
             }
         };
         let frame = match ServerFrame::decode(tag, body) {
-            Ok(ServerFrame::Snapshot {
-                topic,
-                more,
-                members,
-            }) => {
-                let pending = partial.entry(topic).or_default();
-                pending.extend(members);
-                if pending.len() > 2 * MAX_MEMBERS_PER_TOPIC {
-                    debug!(topic = %topic.fmt_short(), "dropping oversized snapshot");
-                    partial.remove(&topic);
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                    continue;
+            Ok(ServerFrame::Roster { more, mut rooms }) => {
+                if let Some(mut started) = partial.take() {
+                    match rooms.first_mut() {
+                        Some(rest) if rest.topic == started.topic => {
+                            started.members.append(&mut rest.members);
+                            *rest = started;
+                        }
+                        _ => {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            debug!(topic = %started.topic.fmt_short(), "dropping an unfinished roster");
+                        }
+                    }
                 }
                 if more {
+                    partial = rooms.pop();
+                }
+                if partial
+                    .as_ref()
+                    .is_some_and(|room| room.members.len() > 2 * MAX_MEMBERS_PER_TOPIC)
+                {
+                    partial = None;
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    debug!("dropping an oversized roster");
+                }
+                if rooms.is_empty() {
                     continue;
                 }
-                ServerFrame::Snapshot {
-                    topic,
-                    more: false,
-                    members: partial.remove(&topic).unwrap_or_default(),
-                }
+                ServerFrame::Roster { more: false, rooms }
             }
             Ok(ServerFrame::Deliver { .. }) => {
                 skipped.fetch_add(1, Ordering::Relaxed);
@@ -374,7 +386,7 @@ mod tests {
     use bytes::BufMut;
 
     use super::*;
-    use crate::proto::{SNAPSHOT_CHUNK_BYTES, encode_snapshot, tag};
+    use crate::proto::{Member, ROSTER_CHUNK_BYTES, encode_rosters, tag};
 
     fn member(seed: u8) -> Member {
         Member {
@@ -383,18 +395,18 @@ mod tests {
         }
     }
 
-    /// Unknown tags, malformed bodies and DELIVERs are skipped; chunked
-    /// snapshots arrive merged; a bad length prefix ends the stream.
+    /// Unknown tags, malformed bodies and DELIVERs are skipped; a room split
+    /// across chunks arrives whole; a bad length prefix ends the stream.
     #[tokio::test]
-    async fn pump_skips_garbage_and_merges_snapshots() {
+    async fn pump_skips_garbage_and_completes_rosters() {
         let topic = Topic([5; 32]);
         let other = Topic([6; 32]);
         let members: Vec<Member> = (1..=5).map(member).collect();
         let mut wire = Vec::new();
         // Unknown tag.
         wire.extend_from_slice(&[0, 0, 0, 4, 0x7E, 1, 2, 3]);
-        // A JOINED that is too short.
-        wire.extend_from_slice(&[0, 0, 0, 3, tag::JOINED, 1, 2]);
+        // An ONLINE that is too short.
+        wire.extend_from_slice(&[0, 0, 0, 3, tag::ONLINE, 1, 2]);
         // A DELIVER belongs on a lane stream.
         wire.extend_from_slice(
             &ServerFrame::Deliver {
@@ -403,10 +415,14 @@ mod tests {
             }
             .encode(),
         );
-        for chunk in encode_snapshot(topic, &members, 2, SNAPSHOT_CHUNK_BYTES) {
-            wire.extend_from_slice(&chunk);
-        }
-        for chunk in encode_snapshot(other, &[], 2, SNAPSHOT_CHUNK_BYTES) {
+        let rooms = [
+            RoomRoster { topic, members },
+            RoomRoster {
+                topic: other,
+                members: vec![],
+            },
+        ];
+        for chunk in encode_rosters(&rooms, 2, ROSTER_CHUNK_BYTES) {
             wire.extend_from_slice(&chunk);
         }
         wire.extend_from_slice(
@@ -419,9 +435,9 @@ mod tests {
         // Fatal: zero length. Nothing after it is read.
         wire.put_u32(0);
         wire.extend_from_slice(
-            &ServerFrame::Joined {
-                topic,
+            &ServerFrame::Offline {
                 id: member(9).id,
+                topics: vec![topic],
             }
             .encode(),
         );
@@ -430,20 +446,13 @@ mod tests {
         let skipped = Arc::new(AtomicU64::new(0));
         pump_frames(&wire[..], tx, skipped.clone()).await;
 
+        // Both rooms finish in the same chunk: the first one's last member
+        // and the empty one.
         assert_eq!(
             rx.recv().await,
-            Some(ServerFrame::Snapshot {
-                topic,
+            Some(ServerFrame::Roster {
                 more: false,
-                members
-            })
-        );
-        assert_eq!(
-            rx.recv().await,
-            Some(ServerFrame::Snapshot {
-                topic: other,
-                more: false,
-                members: vec![]
+                rooms: rooms.to_vec(),
             })
         );
         assert_eq!(
@@ -473,9 +482,9 @@ mod tests {
         let mut control = vec![Lane::Control.byte()];
         control.extend_from_slice(&deliver(topic, b"one"));
         control.extend_from_slice(
-            &ServerFrame::Joined {
-                topic,
+            &ServerFrame::Offline {
                 id: member(1).id,
+                topics: vec![topic],
             }
             .encode(),
         );

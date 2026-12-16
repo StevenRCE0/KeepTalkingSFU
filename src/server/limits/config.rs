@@ -4,7 +4,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use crate::proto::{
-    MAX_MEMBERS_PER_TOPIC, MAX_TOPICS_PER_CONNECTION, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_CHUNK_ENTRIES,
+    MAX_MEMBERS_PER_TOPIC, MAX_TOPICS_PER_CONNECTION, ROSTER_CHUNK_BYTES, ROSTER_CHUNK_ENTRIES,
 };
 
 pub(crate) const MIB: usize = 1024 * 1024;
@@ -36,12 +36,12 @@ impl Rate {
 pub struct Limits {
     /// Members one room may hold ([`MAX_MEMBERS_PER_TOPIC`]).
     pub max_members_per_topic: usize,
-    /// Topics one connection may hold ([`MAX_TOPICS_PER_CONNECTION`]).
+    /// Topics one connection may follow ([`MAX_TOPICS_PER_CONNECTION`]).
     pub max_topics_per_connection: usize,
-    /// SNAPSHOT chunk cut points ([`SNAPSHOT_CHUNK_ENTRIES`],
-    /// [`SNAPSHOT_CHUNK_BYTES`]).
-    pub snapshot_chunk_entries: usize,
-    pub snapshot_chunk_bytes: usize,
+    /// Where ROSTER chunks and merged ONLINE and OFFLINE frames are cut
+    /// ([`ROSTER_CHUNK_ENTRIES`], [`ROSTER_CHUNK_BYTES`]).
+    pub roster_chunk_entries: usize,
+    pub roster_chunk_bytes: usize,
     /// Concurrent connections (including handshakes in progress).
     pub max_connections: usize,
     /// Time a connection has to finish its QUIC handshake.
@@ -66,10 +66,12 @@ pub struct Limits {
     /// Time a stream may accept no bytes before its connection is closed
     /// (session, control, interactive) or it is reset (bulk).
     pub stall_timeout: Duration,
-    /// PUBLISH, PUBLISH_TO (every lane) and ANNOUNCE a connection may send.
+    /// PUBLISH and PUBLISH_TO (every lane) a connection may send, and
+    /// presences it may replace in rooms it already follows.
     pub publish_rate: Rate,
-    /// Room joins (SUBSCRIBE) a connection may make. Each join costs the
-    /// room a JOINED, so this bounds subscribe/unsubscribe churn.
+    /// Rooms a connection may newly follow, one frame each however many a
+    /// FOLLOW lists. Each costs the room an ONLINE, so this bounds
+    /// follow/unfollow churn.
     pub join_rate: Rate,
     /// Datagrams a connection may send for fan-out.
     pub datagram_rate: Rate,
@@ -83,8 +85,8 @@ impl Default for Limits {
         Self {
             max_members_per_topic: MAX_MEMBERS_PER_TOPIC,
             max_topics_per_connection: MAX_TOPICS_PER_CONNECTION,
-            snapshot_chunk_entries: SNAPSHOT_CHUNK_ENTRIES,
-            snapshot_chunk_bytes: SNAPSHOT_CHUNK_BYTES,
+            roster_chunk_entries: ROSTER_CHUNK_ENTRIES,
+            roster_chunk_bytes: ROSTER_CHUNK_BYTES,
             max_connections: 10_000,
             handshake_timeout: Duration::from_secs(15),
             stream_open_timeout: Duration::from_secs(10),
@@ -104,7 +106,7 @@ impl Default for Limits {
                 frames_per_second: 200.0,
                 burst_frames: 400.0,
             },
-            // The burst covers re-subscribing every topic after a reconnect.
+            // The burst covers following every topic again after a reconnect.
             join_rate: Rate::frames(50.0, (MAX_TOPICS_PER_CONNECTION + 88) as f64),
             datagram_rate: Rate {
                 bytes_per_second: MIB as f64,

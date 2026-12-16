@@ -11,10 +11,10 @@
 //!
 //! Rooms are keyed by a 32-byte **topic**. Clients derive it from their
 //! context secret, so the SFU never learns which context a room is; it only
-//! groups subscribers. Identity is the QUIC connection's authenticated
+//! groups followers. Identity is the QUIC connection's authenticated
 //! remote `EndpointId`; there is no hello/challenge. The all-zero topic is
 //! reserved (it marks an ERROR that is not about a topic) and cannot be
-//! subscribed to.
+//! followed.
 //!
 //! # Session stream
 //!
@@ -22,16 +22,19 @@
 //! stream, and speaks first (the SFU only sees the stream once bytes arrive
 //! on it). It carries room management only.
 //!
-//! | dir | tag  | frame       | body                                                           |
-//! |-----|------|-------------|----------------------------------------------------------------|
-//! | C→S | 0x21 | SUBSCRIBE   | topic(32)                                                      |
-//! | C→S | 0x22 | UNSUBSCRIBE | topic(32)                                                      |
-//! | C→S | 0x23 | ANNOUNCE    | topic(32) ‖ blob (≤ 1 KiB)                                     |
-//! | S→C | 0x31 | SNAPSHOT    | topic ‖ flags(u8) ‖ u16 n ‖ n × (id(32) ‖ u32 len ‖ blob)      |
-//! | S→C | 0x32 | JOINED      | topic ‖ id(32)                                                 |
-//! | S→C | 0x33 | LEFT        | topic ‖ id(32)                                                 |
-//! | S→C | 0x34 | PRESENCE    | topic ‖ id(32) ‖ blob                                          |
-//! | S→C | 0x3F | ERROR       | topic ‖ UTF-8 reason (all-zero topic: not about a topic)       |
+//! | dir | tag  | frame    | body                                                            |
+//! |-----|------|----------|-----------------------------------------------------------------|
+//! | C→S | 0x21 | FOLLOW   | n × (topic(32) ‖ u32 len ‖ blob (≤ 1 KiB))                      |
+//! | C→S | 0x22 | UNFOLLOW | n × topic(32)                                                   |
+//! | C→S | 0x23 | LISTEN   | topic(32) ‖ on(u8: 0 or 1)                                      |
+//! | S→C | 0x31 | ROSTER   | flags(u8) ‖ n × (topic(32) ‖ u16 m ‖ m × (id(32) ‖ u32 len ‖ blob)) |
+//! | S→C | 0x32 | ONLINE   | id(32) ‖ n × (topic(32) ‖ u32 len ‖ blob)                       |
+//! | S→C | 0x33 | OFFLINE  | id(32) ‖ n × topic(32)                                          |
+//! | S→C | 0x3F | ERROR    | topic(32) ‖ UTF-8 reason (all-zero topic: not about a topic)    |
+//!
+//! Repeated entries (n) run to the end of the body; a body that ends inside
+//! an entry is malformed and none of it applies. Tag 0x34 (PRESENCE in
+//! sfu/2) is unused.
 //!
 //! A PUBLISH or PUBLISH_TO on the session stream is refused with
 //! `ERROR(topic, "publish on a lane stream")` and dropped.
@@ -54,15 +57,15 @@
 //! | S→C | 0x35 | DELIVER    | topic(32) ‖ payload                                    |
 //!
 //! - PUBLISH is reliable fan-out: the SFU sends DELIVER with the same payload
-//!   to every *other* subscriber of the topic, on the lane it arrived on, so
+//!   to every *other* follower of the topic, on the lane it arrived on, so
 //!   a sender uploads once however large the room.
 //! - PUBLISH_TO is directed: the SFU sends DELIVER only to `recipient`, on
-//!   the same lane, if it is subscribed to the topic and is not the sender;
+//!   the same lane, if it follows the topic and is not the sender;
 //!   otherwise it answers `ERROR(topic, "no such recipient")` on the session
 //!   stream. Large rooms use it instead of a full mesh of connections.
 //! - DELIVER does not name the sender (the sealed payload does), and is the
 //!   same frame whichever way it was published.
-//! - The sender must be subscribed to the topic, whatever the lane.
+//! - The sender must follow the topic, whatever the lane.
 //! - A first byte that is not a lane: the SFU stops the stream
 //!   (STOP_SENDING [`stream_error::UNKNOWN_LANE`]).
 //! - A client bulk stream carries exactly one frame, then FIN. Data after the
@@ -85,9 +88,9 @@
 //! keep the order the SFU forwarded them in (per publisher, the order it
 //! published them on that lane). Nothing is ordered across lanes, across
 //! bulk streams, or between lane streams and the session stream: a DELIVER
-//! may arrive before its topic's SNAPSHOT is complete, and a lane frame can
-//! overtake the SUBSCRIBE it depends on, so a client publishes to a topic
-//! only once its SNAPSHOT has arrived.
+//! may arrive before its topic's ROSTER is complete, and a lane frame can
+//! overtake the FOLLOW it depends on, so a client publishes to a topic only
+//! once its ROSTER has arrived.
 //!
 //! ## Priorities
 //!
@@ -98,28 +101,44 @@
 //!
 //! # Rooms
 //!
-//! - SUBSCRIBE joins the topic's room. The subscriber's first session frame
-//!   for that topic is its SNAPSHOT (the other members and their latest
-//!   blobs); every later JOINED/LEFT/PRESENCE for the topic follows it. A
-//!   SUBSCRIBE for a topic the connection already holds is a no-op: no
-//!   second snapshot, no JOINED.
-//! - SNAPSHOT is chunked. Flags bit 0 is **MORE**: more chunks of this
-//!   topic's snapshot follow. The SFU cuts a chunk at
-//!   [`SNAPSHOT_CHUNK_ENTRIES`] entries or [`SNAPSHOT_CHUNK_BYTES`] of body,
-//!   whichever comes first, and sends a snapshot's chunks back to back. An
-//!   empty room is one chunk with n = 0 and MORE clear. A client accumulates
-//!   chunks until one without MORE and treats the union as the whole room.
-//!   Other flag bits are reserved: senders set them to 0, receivers ignore
-//!   them.
-//! - A room holds at most [`MAX_MEMBERS_PER_TOPIC`] members. A SUBSCRIBE to a
-//!   full room is answered with `ERROR(topic, "room full")` and does not
-//!   subscribe. One connection holds at most [`MAX_TOPICS_PER_CONNECTION`]
-//!   topics (`ERROR(topic, "too many topics")`).
-//! - ANNOUNCE stores the sender's presence blob (its context-sealed endpoint
-//!   id) and is relayed as PRESENCE; a late subscriber gets every latest blob
-//!   in its SNAPSHOT. A zero-length blob means "not announced yet".
-//! - Only subscribers may ANNOUNCE, PUBLISH, PUBLISH_TO or send datagrams to
-//!   a topic.
+//! A client keeps one list of followed rooms and edits it at any time.
+//!
+//! - FOLLOW takes every room it lists. For a room the connection does not
+//!   follow yet it joins and stores the blob as the sender's presence (its
+//!   context-sealed endpoint id); for one it already follows it only
+//!   replaces the presence. An unchanged blob does nothing, so sending the
+//!   whole list again is free. A zero-length blob means "no presence yet".
+//! - Each room stands alone: one that is refused (see Errors) does not
+//!   affect the others in the same FOLLOW.
+//! - ROSTER answers newly followed rooms: the other members and their latest
+//!   presence, possibly for many rooms at once. A room's ROSTER comes before
+//!   any later ONLINE or OFFLINE that names the room. Replacing a presence
+//!   sends no second ROSTER.
+//! - ROSTER is chunked. Flags bit 0 is **MORE**: the last room in this frame
+//!   is not complete and continues as the first room of the next ROSTER,
+//!   which follows directly. Every other room in the frame is complete. The
+//!   SFU cuts a chunk at [`ROSTER_CHUNK_ENTRIES`] members or
+//!   [`ROSTER_CHUNK_BYTES`] of body, whichever comes first. An empty room is
+//!   one entry with m = 0. Other flag bits are reserved: senders set them to
+//!   0, receivers ignore them.
+//! - ONLINE means the device is in these rooms now, with this presence:
+//!   it just followed them, came back on a newer connection, or changed its
+//!   presence. Receivers replace what they had. OFFLINE means it left these
+//!   rooms or its connection ended.
+//! - The SFU queues each room's changes in the order they happened and
+//!   merges neighbouring changes of one device into one frame when it
+//!   writes, so a device that drops and returns ends up online. Entries
+//!   apply in order; a topic can appear twice in one ONLINE, and the later
+//!   entry holds.
+//! - LISTEN 1 asks for the room's datagrams (voice), LISTEN 0 stops them. It
+//!   starts off with every FOLLOW of a new room, so a client sends it again
+//!   after reconnecting or following the room anew.
+//! - A room holds at most [`MAX_MEMBERS_PER_TOPIC`] members. Following a full
+//!   room is answered with `ERROR(topic, "room full")`. One connection
+//!   follows at most [`MAX_TOPICS_PER_CONNECTION`] rooms (`ERROR(topic, "too
+//!   many topics")`).
+//! - Only followers may LISTEN, PUBLISH, PUBLISH_TO or send datagrams to a
+//!   topic.
 //!
 //! # Errors
 //!
@@ -140,11 +159,12 @@
 //! # Server policy
 //!
 //! The SFU bounds each connection (defaults in `server::Limits`): a per
-//! connection token bucket for PUBLISH+PUBLISH_TO+ANNOUNCE across all lanes
-//! (bytes and frames; over the limit → `ERROR(topic, "rate limited")`, frame
-//! dropped), one for room joins (over the limit → `ERROR(topic, "rate
-//! limited")`, not subscribed) and one for datagrams (over the limit →
-//! dropped silently). Outbound, the session stream and the control and
+//! connection token bucket for PUBLISH+PUBLISH_TO across all lanes and for
+//! replaced presences, each counting as one frame (bytes and frames; over the
+//! limit → `ERROR(topic, "rate limited")`, frame dropped or presence kept as
+//! it was), one for newly followed rooms, one token each (over the limit →
+//! `ERROR(topic, "rate limited")`, not followed) and one for datagrams (over
+//! the limit → dropped silently). Outbound, the session stream and the control and
 //! interactive lanes share one byte budget: a connection over it is closed
 //! with [`close::SLOW_CONSUMER`], one whose session, control or interactive
 //! stream makes no write progress for the stall timeout with
@@ -155,7 +175,9 @@
 //! # Datagrams
 //!
 //! QUIC datagrams on the SFU connection are `topic(32) ‖ payload`. The SFU
-//! forwards the identical bytes to every other subscriber, best effort (voice).
+//! forwards the identical bytes to every other member that is listening (see
+//! LISTEN), best effort (voice). The sender needs to follow the topic, not to
+//! listen.
 
 use std::fmt;
 
@@ -165,59 +187,61 @@ use iroh::EndpointId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// ALPN for the SFU protocol.
-pub const SFU_ALPN: &[u8] = b"keeptalking/sfu/2";
-/// Largest presence blob a client may announce. Real blobs are ~112 bytes.
-pub const MAX_ANNOUNCE_LEN: usize = 1024;
+pub const SFU_ALPN: &[u8] = b"keeptalking/sfu/3";
+/// Largest presence blob a FOLLOW entry may carry. Real blobs are ~112 bytes.
+pub const MAX_PRESENCE_LEN: usize = 1024;
 /// Largest payload a client may publish (one sealed envelope).
 pub const MAX_PUBLISH_LEN: usize = 1 << 20;
 /// Largest frame on the wire: a full publish plus headroom.
 pub const MAX_FRAME_LEN: usize = MAX_PUBLISH_LEN + 64 * 1024;
 /// Members one room may hold.
 pub const MAX_MEMBERS_PER_TOPIC: usize = 1024;
-/// Topics one connection may subscribe to at once.
+/// Topics one connection may follow at once.
 pub const MAX_TOPICS_PER_CONNECTION: usize = 512;
-/// Most entries in one SNAPSHOT chunk.
-pub const SNAPSHOT_CHUNK_ENTRIES: usize = 256;
-/// Most body bytes in one SNAPSHOT chunk (unless a single entry is larger).
-pub const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
-/// SNAPSHOT flag: more chunks of this topic's snapshot follow.
-pub const SNAPSHOT_MORE: u8 = 0x01;
+/// Most members in one ROSTER chunk, and most rooms in one merged ONLINE or
+/// OFFLINE.
+pub const ROSTER_CHUNK_ENTRIES: usize = 256;
+/// Most body bytes in one ROSTER chunk or merged ONLINE (unless a single
+/// entry is larger).
+pub const ROSTER_CHUNK_BYTES: usize = 256 * 1024;
+/// ROSTER flag: the frame's last room continues in the next ROSTER.
+pub const ROSTER_MORE: u8 = 0x01;
 
 /// Frame type tags.
 pub mod tag {
-    pub const SUBSCRIBE: u8 = 0x21;
-    pub const UNSUBSCRIBE: u8 = 0x22;
-    pub const ANNOUNCE: u8 = 0x23;
+    pub const FOLLOW: u8 = 0x21;
+    pub const UNFOLLOW: u8 = 0x22;
+    pub const LISTEN: u8 = 0x23;
     pub const PUBLISH: u8 = 0x24;
     pub const PUBLISH_TO: u8 = 0x25;
-    pub const SNAPSHOT: u8 = 0x31;
-    pub const JOINED: u8 = 0x32;
-    pub const LEFT: u8 = 0x33;
-    pub const PRESENCE: u8 = 0x34;
+    pub const ROSTER: u8 = 0x31;
+    pub const ONLINE: u8 = 0x32;
+    pub const OFFLINE: u8 = 0x33;
     pub const DELIVER: u8 = 0x35;
     pub const ERROR: u8 = 0x3F;
 }
 
 /// Fixed ERROR reasons for refused frames.
 pub mod reason {
-    /// SUBSCRIBE to a room at [`super::MAX_MEMBERS_PER_TOPIC`].
+    /// FOLLOW of a room at [`super::MAX_MEMBERS_PER_TOPIC`].
     pub const ROOM_FULL: &str = "room full";
-    /// SUBSCRIBE beyond [`super::MAX_TOPICS_PER_CONNECTION`].
+    /// FOLLOW beyond [`super::MAX_TOPICS_PER_CONNECTION`].
     pub const TOO_MANY_TOPICS: &str = "too many topics";
-    /// PUBLISH/ANNOUNCE or room join over the connection's rate limit.
+    /// PUBLISH, a replaced presence or a newly followed room over the
+    /// connection's rate limit.
     pub const RATE_LIMITED: &str = "rate limited";
-    /// ANNOUNCE/PUBLISH to a topic the connection is not subscribed to.
+    /// LISTEN/PUBLISH to a topic the connection does not follow.
     pub const NOT_SUBSCRIBED: &str = "not subscribed";
-    /// ANNOUNCE blob above [`super::MAX_ANNOUNCE_LEN`].
-    pub const ANNOUNCE_TOO_LARGE: &str = "announce too large";
+    /// FOLLOW blob above [`super::MAX_PRESENCE_LEN`].
+    pub const PRESENCE_TOO_LARGE: &str = "announce too large";
     /// PUBLISH payload above [`super::MAX_PUBLISH_LEN`].
     pub const PUBLISH_TOO_LARGE: &str = "publish too large";
-    /// SUBSCRIBE to the all-zero topic.
+    /// FOLLOW of the all-zero topic.
     pub const RESERVED_TOPIC: &str = "reserved topic";
     /// PUBLISH/PUBLISH_TO on the session stream: publishes belong on a lane
     /// stream.
     pub const PUBLISH_ON_SESSION: &str = "publish on a lane stream";
-    /// PUBLISH_TO whose recipient is not subscribed to the topic, or is the
+    /// PUBLISH_TO whose recipient does not follow the topic, or is the
     /// sender.
     pub const NO_SUCH_RECIPIENT: &str = "no such recipient";
 }
@@ -382,18 +406,26 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A room and one device's presence in it: an entry of FOLLOW and ONLINE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomPresence {
+    pub topic: Topic,
+    /// Empty if there is no presence yet.
+    pub blob: Bytes,
+}
+
 /// A frame sent by a client to the SFU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientFrame {
-    Subscribe {
-        topic: Topic,
+    Follow {
+        rooms: Vec<RoomPresence>,
     },
-    Unsubscribe {
-        topic: Topic,
+    Unfollow {
+        topics: Vec<Topic>,
     },
-    Announce {
+    Listen {
         topic: Topic,
-        blob: Bytes,
+        on: bool,
     },
     Publish {
         topic: Topic,
@@ -406,37 +438,38 @@ pub enum ClientFrame {
     },
 }
 
-/// One entry of a [`ServerFrame::Snapshot`].
+/// One other member in a [`RoomRoster`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub id: EndpointId,
-    /// Latest announced presence, empty if the member has not announced.
+    /// Latest presence, empty if the member has none yet.
     pub blob: Bytes,
+}
+
+/// The other members of one room, or a chunk of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomRoster {
+    pub topic: Topic,
+    pub members: Vec<Member>,
 }
 
 /// A frame sent by the SFU to a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerFrame {
-    /// One chunk of a room snapshot; `more` means further chunks follow.
-    /// [`crate::client::SfuClient`] hands out assembled snapshots only
-    /// (`more == false`, every member).
-    Snapshot {
-        topic: Topic,
+    /// The members of newly followed rooms; `more` means the last room
+    /// continues in the next ROSTER. [`crate::client::SfuClient`] hands out
+    /// complete rooms only (`more == false`).
+    Roster {
         more: bool,
-        members: Vec<Member>,
+        rooms: Vec<RoomRoster>,
     },
-    Joined {
-        topic: Topic,
+    Online {
         id: EndpointId,
+        rooms: Vec<RoomPresence>,
     },
-    Left {
-        topic: Topic,
+    Offline {
         id: EndpointId,
-    },
-    Presence {
-        topic: Topic,
-        id: EndpointId,
-        blob: Bytes,
+        topics: Vec<Topic>,
     },
     Deliver {
         topic: Topic,
@@ -453,18 +486,16 @@ pub enum ServerFrame {
 impl ClientFrame {
     pub fn encode(&self) -> Bytes {
         match self {
-            ClientFrame::Subscribe { topic } => encode(tag::SUBSCRIBE, 32, |out| {
-                out.put_slice(topic.as_bytes());
+            ClientFrame::Follow { rooms } => encode(tag::FOLLOW, presences_len(rooms), |out| {
+                put_presences(out, rooms);
             }),
-            ClientFrame::Unsubscribe { topic } => encode(tag::UNSUBSCRIBE, 32, |out| {
-                out.put_slice(topic.as_bytes());
+            ClientFrame::Unfollow { topics } => encode(tag::UNFOLLOW, 32 * topics.len(), |out| {
+                put_topics(out, topics);
             }),
-            ClientFrame::Announce { topic, blob } => {
-                encode(tag::ANNOUNCE, 32 + blob.len(), |out| {
-                    out.put_slice(topic.as_bytes());
-                    out.put_slice(blob);
-                })
-            }
+            ClientFrame::Listen { topic, on } => encode(tag::LISTEN, 33, |out| {
+                out.put_slice(topic.as_bytes());
+                out.put_u8(u8::from(*on));
+            }),
             ClientFrame::Publish { topic, payload } => {
                 encode(tag::PUBLISH, 32 + payload.len(), |out| {
                     out.put_slice(topic.as_bytes());
@@ -483,17 +514,6 @@ impl ClientFrame {
         }
     }
 
-    /// The frame's topic.
-    pub fn topic(&self) -> Topic {
-        match self {
-            ClientFrame::Subscribe { topic }
-            | ClientFrame::Unsubscribe { topic }
-            | ClientFrame::Announce { topic, .. }
-            | ClientFrame::Publish { topic, .. }
-            | ClientFrame::PublishTo { topic, .. } => *topic,
-        }
-    }
-
     /// PUBLISH and PUBLISH_TO, the frames that belong on lane streams.
     pub fn is_lane_frame(&self) -> bool {
         matches!(
@@ -504,15 +524,21 @@ impl ClientFrame {
 
     pub fn decode(tag: u8, mut body: Bytes) -> Result<Self> {
         let frame = match tag {
-            tag::SUBSCRIBE => ClientFrame::Subscribe {
-                topic: take_topic(&mut body)?,
+            tag::FOLLOW => ClientFrame::Follow {
+                rooms: take_presences(&mut body)?,
             },
-            tag::UNSUBSCRIBE => ClientFrame::Unsubscribe {
-                topic: take_topic(&mut body)?,
+            tag::UNFOLLOW => ClientFrame::Unfollow {
+                topics: take_topics(&mut body)?,
             },
-            tag::ANNOUNCE => {
+            tag::LISTEN => {
                 let topic = take_topic(&mut body)?;
-                return Ok(ClientFrame::Announce { topic, blob: body });
+                ensure!(body.remaining() >= 1, "truncated listen flag");
+                let on = match body.get_u8() {
+                    0 => false,
+                    1 => true,
+                    other => bail!("listen flag {other} is neither 0 nor 1"),
+                };
+                ClientFrame::Listen { topic, on }
             }
             tag::PUBLISH => {
                 let topic = take_topic(&mut body)?;
@@ -543,27 +569,26 @@ impl ClientFrame {
 impl ServerFrame {
     pub fn encode(&self) -> Bytes {
         match self {
-            ServerFrame::Snapshot {
-                topic,
-                more,
-                members,
-            } => {
-                let members = &members[..members.len().min(usize::from(u16::MAX))];
-                encode_snapshot_chunk(*topic, *more, members)
+            ServerFrame::Roster { more, rooms } => {
+                let rooms: Vec<(Topic, &[Member])> = rooms
+                    .iter()
+                    .map(|room| {
+                        let len = room.members.len().min(usize::from(u16::MAX));
+                        (room.topic, &room.members[..len])
+                    })
+                    .collect();
+                encode_roster_chunk(*more, &rooms)
             }
-            ServerFrame::Joined { topic, id } => encode(tag::JOINED, 64, |out| {
-                out.put_slice(topic.as_bytes());
-                out.put_slice(id.as_bytes());
-            }),
-            ServerFrame::Left { topic, id } => encode(tag::LEFT, 64, |out| {
-                out.put_slice(topic.as_bytes());
-                out.put_slice(id.as_bytes());
-            }),
-            ServerFrame::Presence { topic, id, blob } => {
-                encode(tag::PRESENCE, 64 + blob.len(), |out| {
-                    out.put_slice(topic.as_bytes());
+            ServerFrame::Online { id, rooms } => {
+                encode(tag::ONLINE, 32 + presences_len(rooms), |out| {
                     out.put_slice(id.as_bytes());
-                    out.put_slice(blob);
+                    put_presences(out, rooms);
+                })
+            }
+            ServerFrame::Offline { id, topics } => {
+                encode(tag::OFFLINE, 32 + 32 * topics.len(), |out| {
+                    out.put_slice(id.as_bytes());
+                    put_topics(out, topics);
                 })
             }
             ServerFrame::Deliver { topic, payload } => {
@@ -581,47 +606,26 @@ impl ServerFrame {
 
     pub fn decode(tag: u8, mut body: Bytes) -> Result<Self> {
         let frame = match tag {
-            tag::SNAPSHOT => {
-                let topic = take_topic(&mut body)?;
-                ensure!(body.remaining() >= 3, "truncated snapshot header");
+            tag::ROSTER => {
+                ensure!(body.remaining() >= 1, "truncated roster flags");
                 let flags = body.get_u8();
-                let count = body.get_u16();
-                // Each entry takes at least 36 bytes, so a bogus count cannot
-                // make us reserve much more than the body.
-                let mut members = Vec::with_capacity(usize::from(count).min(body.remaining() / 36));
-                for _ in 0..count {
-                    let id = take_id(&mut body)?;
-                    ensure!(body.remaining() >= 4, "truncated snapshot blob length");
-                    let len = body.get_u32() as usize;
-                    ensure!(body.remaining() >= len, "truncated snapshot blob");
-                    members.push(Member {
-                        id,
-                        blob: body.split_to(len),
-                    });
+                let mut rooms = Vec::with_capacity(body.remaining() / ROOM_HEAD_LEN);
+                while body.has_remaining() {
+                    rooms.push(take_room_roster(&mut body)?);
                 }
-                ServerFrame::Snapshot {
-                    topic,
-                    more: flags & SNAPSHOT_MORE != 0,
-                    members,
+                ServerFrame::Roster {
+                    more: flags & ROSTER_MORE != 0,
+                    rooms,
                 }
             }
-            tag::JOINED => ServerFrame::Joined {
-                topic: take_topic(&mut body)?,
+            tag::ONLINE => ServerFrame::Online {
                 id: take_id(&mut body)?,
+                rooms: take_presences(&mut body)?,
             },
-            tag::LEFT => ServerFrame::Left {
-                topic: take_topic(&mut body)?,
+            tag::OFFLINE => ServerFrame::Offline {
                 id: take_id(&mut body)?,
+                topics: take_topics(&mut body)?,
             },
-            tag::PRESENCE => {
-                let topic = take_topic(&mut body)?;
-                let id = take_id(&mut body)?;
-                return Ok(ServerFrame::Presence {
-                    topic,
-                    id,
-                    blob: body,
-                });
-            }
             tag::DELIVER => {
                 let topic = take_topic(&mut body)?;
                 return Ok(ServerFrame::Deliver {
@@ -647,65 +651,145 @@ impl ServerFrame {
     }
 }
 
-/// Body bytes one member takes in a SNAPSHOT: `id(32) ‖ u32 len ‖ blob`.
-pub fn snapshot_entry_len(member: &Member) -> usize {
-    32 + 4 + member.blob.len()
+/// Body bytes one room takes in FOLLOW and ONLINE: `topic ‖ u32 len ‖ blob`.
+pub fn presence_entry_len(room: &RoomPresence) -> usize {
+    32 + 4 + room.blob.len()
 }
 
-/// SNAPSHOT body bytes before the entries: `topic ‖ flags ‖ u16 n`.
-const SNAPSHOT_HEAD_LEN: usize = 32 + 1 + 2;
+fn presences_len(rooms: &[RoomPresence]) -> usize {
+    rooms.iter().map(presence_entry_len).sum()
+}
 
-/// Splits `members` into SNAPSHOT chunks of at most `max_entries` entries
-/// and `max_body` body bytes and encodes them, MORE set on all but the last.
-/// An empty room is one empty chunk. An entry larger than `max_body` on its
-/// own still goes out, alone in its chunk.
-pub fn encode_snapshot(
-    topic: Topic,
-    members: &[Member],
-    max_entries: usize,
-    max_body: usize,
-) -> Vec<Bytes> {
-    let max_entries = max_entries.clamp(1, usize::from(u16::MAX));
-    let mut chunks = Vec::with_capacity(members.len() / max_entries + 1);
-    let mut start = 0;
-    loop {
-        let mut end = start;
-        let mut body = SNAPSHOT_HEAD_LEN;
-        while end < members.len() && end - start < max_entries {
-            let entry = snapshot_entry_len(&members[end]);
-            if end > start && body + entry > max_body {
-                break;
-            }
-            body += entry;
-            end += 1;
-        }
-        let more = end < members.len();
-        chunks.push(encode_snapshot_chunk(topic, more, &members[start..end]));
-        if !more {
-            return chunks;
-        }
-        start = end;
+fn put_presences(out: &mut BytesMut, rooms: &[RoomPresence]) {
+    for room in rooms {
+        out.put_slice(room.topic.as_bytes());
+        out.put_u32(room.blob.len() as u32);
+        out.put_slice(&room.blob);
     }
 }
 
-/// Wire size of [`encode_snapshot`]'s output to within a few chunk headers,
-/// cheap enough to compute under a lock (for queue accounting).
-pub fn snapshot_wire_len(members: &[Member], max_entries: usize) -> usize {
-    let entries: usize = members.iter().map(snapshot_entry_len).sum();
-    let chunks = (members.len() / max_entries.max(1)).max(entries / SNAPSHOT_CHUNK_BYTES) + 1;
-    entries + chunks * (5 + SNAPSHOT_HEAD_LEN)
+fn take_presences(body: &mut Bytes) -> Result<Vec<RoomPresence>> {
+    let mut rooms = Vec::with_capacity(body.remaining() / 36);
+    while body.has_remaining() {
+        let topic = take_topic(body)?;
+        let blob = take_blob(body)?;
+        rooms.push(RoomPresence { topic, blob });
+    }
+    Ok(rooms)
 }
 
-fn encode_snapshot_chunk(topic: Topic, more: bool, members: &[Member]) -> Bytes {
-    let body: usize = SNAPSHOT_HEAD_LEN + members.iter().map(snapshot_entry_len).sum::<usize>();
-    encode(tag::SNAPSHOT, body, |out| {
+fn put_topics(out: &mut BytesMut, topics: &[Topic]) {
+    for topic in topics {
         out.put_slice(topic.as_bytes());
-        out.put_u8(if more { SNAPSHOT_MORE } else { 0 });
-        out.put_u16(members.len() as u16);
-        for member in members {
-            out.put_slice(member.id.as_bytes());
-            out.put_u32(member.blob.len() as u32);
-            out.put_slice(&member.blob);
+    }
+}
+
+fn take_topics(body: &mut Bytes) -> Result<Vec<Topic>> {
+    let mut topics = Vec::with_capacity(body.remaining() / 32);
+    while body.has_remaining() {
+        topics.push(take_topic(body)?);
+    }
+    Ok(topics)
+}
+
+/// Body bytes one member takes in a ROSTER: `id(32) ‖ u32 len ‖ blob`.
+pub fn member_entry_len(member: &Member) -> usize {
+    32 + 4 + member.blob.len()
+}
+
+/// ROSTER body bytes before the first room: the flags.
+const ROSTER_HEAD_LEN: usize = 1;
+/// ROSTER body bytes before a room's members: `topic ‖ u16 m`.
+const ROOM_HEAD_LEN: usize = 32 + 2;
+
+fn take_room_roster(body: &mut Bytes) -> Result<RoomRoster> {
+    let topic = take_topic(body)?;
+    ensure!(body.remaining() >= 2, "truncated roster member count");
+    let count = body.get_u16();
+    // Each member takes at least 36 bytes, so a bogus count cannot make us
+    // reserve much more than the body.
+    let mut members = Vec::with_capacity(usize::from(count).min(body.remaining() / 36));
+    for _ in 0..count {
+        let id = take_id(body)?;
+        let blob = take_blob(body)?;
+        members.push(Member { id, blob });
+    }
+    Ok(RoomRoster { topic, members })
+}
+
+/// Encodes whole rooms into ROSTER chunks of at most `max_entries` members
+/// and `max_body` body bytes, in order. A room that does not fit is split:
+/// MORE is set and it continues as the next chunk's first room. A member
+/// larger than `max_body` on its own still goes out, alone in its chunk.
+pub fn encode_rosters(rooms: &[RoomRoster], max_entries: usize, max_body: usize) -> Vec<Bytes> {
+    let max_entries = max_entries.clamp(1, usize::from(u16::MAX));
+    let mut chunks = Vec::new();
+    let mut chunk: Vec<(Topic, &[Member])> = Vec::new();
+    let (mut entries, mut body) = (0, ROSTER_HEAD_LEN);
+    for room in rooms {
+        let mut rest = &room.members[..];
+        loop {
+            // Start the room in this chunk only if its head and first member
+            // fit, unless the chunk is empty.
+            let first = rest.first().map_or(0, member_entry_len);
+            let full = entries >= max_entries && !rest.is_empty();
+            if !chunk.is_empty() && (full || body + ROOM_HEAD_LEN + first > max_body) {
+                chunks.push(encode_roster_chunk(false, &chunk));
+                chunk.clear();
+                (entries, body) = (0, ROSTER_HEAD_LEN);
+            }
+            body += ROOM_HEAD_LEN;
+            let mut taken = 0;
+            while taken < rest.len() && entries < max_entries {
+                let entry = member_entry_len(&rest[taken]);
+                if entries > 0 && body + entry > max_body {
+                    break;
+                }
+                body += entry;
+                entries += 1;
+                taken += 1;
+            }
+            let (here, later) = rest.split_at(taken);
+            chunk.push((room.topic, here));
+            rest = later;
+            if rest.is_empty() {
+                break;
+            }
+            chunks.push(encode_roster_chunk(true, &chunk));
+            chunk.clear();
+            (entries, body) = (0, ROSTER_HEAD_LEN);
+        }
+    }
+    if !chunk.is_empty() {
+        chunks.push(encode_roster_chunk(false, &chunk));
+    }
+    chunks
+}
+
+/// Wire size of one room's ROSTER on its own, to within a few chunk
+/// headers: cheap enough to compute under a lock (for queue accounting).
+pub fn roster_wire_len(members: &[Member], max_entries: usize) -> usize {
+    let entries: usize = members.iter().map(member_entry_len).sum();
+    let chunks = (members.len() / max_entries.max(1)).max(entries / ROSTER_CHUNK_BYTES) + 1;
+    entries + chunks * (5 + ROSTER_HEAD_LEN + ROOM_HEAD_LEN)
+}
+
+fn encode_roster_chunk(more: bool, rooms: &[(Topic, &[Member])]) -> Bytes {
+    let body: usize = ROSTER_HEAD_LEN
+        + rooms
+            .iter()
+            .map(|(_, members)| ROOM_HEAD_LEN + members.iter().map(member_entry_len).sum::<usize>())
+            .sum::<usize>();
+    encode(tag::ROSTER, body, |out| {
+        out.put_u8(if more { ROSTER_MORE } else { 0 });
+        for (topic, members) in rooms {
+            out.put_slice(topic.as_bytes());
+            out.put_u16(members.len() as u16);
+            for member in *members {
+                out.put_slice(member.id.as_bytes());
+                out.put_u32(member.blob.len() as u32);
+                out.put_slice(&member.blob);
+            }
         }
     })
 }
@@ -746,6 +830,14 @@ fn encode(tag: u8, body_len: usize, body: impl FnOnce(&mut BytesMut)) -> Bytes {
 fn take_topic(body: &mut Bytes) -> Result<Topic> {
     ensure!(body.remaining() >= 32, "truncated topic");
     Ok(Topic(body.split_to(32)[..].try_into().expect("32 bytes")))
+}
+
+/// `u32 len ‖ blob`.
+fn take_blob(body: &mut Bytes) -> Result<Bytes> {
+    ensure!(body.remaining() >= 4, "truncated blob length");
+    let len = body.get_u32() as usize;
+    ensure!(body.remaining() >= len, "truncated blob");
+    Ok(body.split_to(len))
 }
 
 fn take_id(body: &mut Bytes) -> Result<EndpointId> {
@@ -858,16 +950,15 @@ mod tests {
     async fn frames_roundtrip() {
         let topic = Topic([7; 32]);
         for frame in [
-            ClientFrame::Subscribe { topic },
-            ClientFrame::Unsubscribe { topic },
-            ClientFrame::Announce {
-                topic,
-                blob: Bytes::from_static(b"sealed"),
+            ClientFrame::Follow {
+                rooms: vec![presence(topic, b"sealed"), presence(Topic([8; 32]), b"")],
             },
-            ClientFrame::Announce {
-                topic,
-                blob: Bytes::new(),
+            ClientFrame::Follow { rooms: vec![] },
+            ClientFrame::Unfollow {
+                topics: vec![topic, Topic([8; 32])],
             },
+            ClientFrame::Listen { topic, on: true },
+            ClientFrame::Listen { topic, on: false },
             ClientFrame::Publish {
                 topic,
                 payload: Bytes::from_static(b"payload"),
@@ -886,31 +977,39 @@ mod tests {
             assert_eq!(roundtrip_client(frame.clone()).await, frame);
         }
         for frame in [
-            ServerFrame::Snapshot {
-                topic,
+            ServerFrame::Roster {
                 more: true,
-                members: vec![
-                    Member {
-                        id: id(1),
-                        blob: Bytes::from_static(b"a"),
+                rooms: vec![
+                    RoomRoster {
+                        topic,
+                        members: vec![
+                            Member {
+                                id: id(1),
+                                blob: Bytes::from_static(b"a"),
+                            },
+                            Member {
+                                id: id(2),
+                                blob: Bytes::new(),
+                            },
+                        ],
                     },
-                    Member {
-                        id: id(2),
-                        blob: Bytes::new(),
+                    RoomRoster {
+                        topic: Topic([8; 32]),
+                        members: vec![],
                     },
                 ],
             },
-            ServerFrame::Snapshot {
-                topic,
+            ServerFrame::Roster {
                 more: false,
-                members: vec![],
+                rooms: vec![],
             },
-            ServerFrame::Joined { topic, id: id(3) },
-            ServerFrame::Left { topic, id: id(3) },
-            ServerFrame::Presence {
-                topic,
-                id: id(4),
-                blob: Bytes::from_static(b"x"),
+            ServerFrame::Online {
+                id: id(3),
+                rooms: vec![presence(topic, b"x"), presence(Topic([8; 32]), b"")],
+            },
+            ServerFrame::Offline {
+                id: id(3),
+                topics: vec![topic, Topic([8; 32])],
             },
             ServerFrame::Deliver {
                 topic,
@@ -929,37 +1028,110 @@ mod tests {
         }
     }
 
-    #[test]
-    fn snapshot_and_error_layout() {
-        let topic = Topic([0xAB; 32]);
-        let empty = ServerFrame::Snapshot {
+    fn presence(topic: Topic, blob: &'static [u8]) -> RoomPresence {
+        RoomPresence {
             topic,
-            more: false,
-            members: vec![],
+            blob: Bytes::from_static(blob),
         }
-        .encode();
-        assert_eq!(&empty[..5], &[0, 0, 0, 36, tag::SNAPSHOT]);
-        assert_eq!(&empty[5..37], &[0xAB; 32]);
-        assert_eq!(&empty[37..], &[0, 0, 0]);
+    }
 
+    /// `length ‖ tag ‖ body`, spelled out.
+    fn wire(tag: u8, body: &[&[u8]]) -> Vec<u8> {
+        let body = body.concat();
+        let length = (1 + body.len() as u32).to_be_bytes();
+        [&length[..], &[tag], &body].concat()
+    }
+
+    /// Every session frame byte for byte: clients are written from these.
+    #[test]
+    fn session_frame_layouts() {
+        let (a, b) = (Topic([0xAA; 32]), Topic([0xBB; 32]));
+        let (one, two) = (id(1), id(2));
+        let (ta, tb) = (&a.0[..], &b.0[..]);
+
+        let follow = ClientFrame::Follow {
+            rooms: vec![presence(a, b"hi"), presence(b, b"")],
+        };
+        assert_eq!(
+            follow.encode(),
+            wire(0x21, &[ta, &[0, 0, 0, 2], b"hi", tb, &[0, 0, 0, 0]])
+        );
+        assert_eq!(&follow.encode()[..5], &[0, 0, 0, 75, 0x21]);
+        let unfollow = ClientFrame::Unfollow { topics: vec![a, b] };
+        assert_eq!(unfollow.encode(), wire(0x22, &[ta, tb]));
+        for on in [false, true] {
+            let listen = ClientFrame::Listen { topic: a, on };
+            assert_eq!(listen.encode(), wire(0x23, &[ta, &[u8::from(on)]]));
+        }
+
+        let roster = ServerFrame::Roster {
+            more: true,
+            rooms: vec![
+                RoomRoster {
+                    topic: a,
+                    members: vec![],
+                },
+                RoomRoster {
+                    topic: b,
+                    members: vec![
+                        Member {
+                            id: one,
+                            blob: Bytes::from_static(b"p"),
+                        },
+                        Member {
+                            id: two,
+                            blob: Bytes::new(),
+                        },
+                    ],
+                },
+            ],
+        };
+        assert_eq!(
+            roster.encode(),
+            wire(
+                0x31,
+                &[
+                    &[ROSTER_MORE],
+                    ta,
+                    &[0, 0],
+                    tb,
+                    &[0, 2],
+                    one.as_bytes(),
+                    &[0, 0, 0, 1],
+                    b"p",
+                    two.as_bytes(),
+                    &[0, 0, 0, 0],
+                ]
+            )
+        );
+        let online = ServerFrame::Online {
+            id: one,
+            rooms: vec![presence(a, b"p"), presence(b, b"")],
+        };
+        assert_eq!(
+            online.encode(),
+            wire(
+                0x32,
+                &[one.as_bytes(), ta, &[0, 0, 0, 1], b"p", tb, &[0, 0, 0, 0]]
+            )
+        );
+        let offline = ServerFrame::Offline {
+            id: one,
+            topics: vec![a, b],
+        };
+        assert_eq!(offline.encode(), wire(0x33, &[one.as_bytes(), ta, tb]));
         let error = ServerFrame::Error {
             topic: None,
             reason: "x".into(),
-        }
-        .encode();
-        assert_eq!(&error[..5], &[0, 0, 0, 34, tag::ERROR]);
-        assert_eq!(&error[5..37], &[0; 32]);
-        assert_eq!(&error[37..], b"x");
+        };
+        assert_eq!(error.encode(), wire(0x3F, &[&[0; 32], b"x"]));
 
         // Reserved flag bits are ignored.
-        let mut body = BytesMut::from(&empty[5..]);
-        body[32] = 0xFE;
         assert_eq!(
-            ServerFrame::decode(tag::SNAPSHOT, body.freeze()).unwrap(),
-            ServerFrame::Snapshot {
-                topic,
+            ServerFrame::decode(tag::ROSTER, Bytes::from_static(&[0xFE])).unwrap(),
+            ServerFrame::Roster {
                 more: false,
-                members: vec![]
+                rooms: vec![]
             }
         );
     }
@@ -973,97 +1145,118 @@ mod tests {
             .collect()
     }
 
-    fn decode_chunks(chunks: &[Bytes]) -> Vec<(bool, Vec<Member>)> {
-        chunks
-            .iter()
-            .map(|chunk| {
-                assert!(chunk.len() - 4 <= MAX_FRAME_LEN);
-                let mut chunk = chunk.clone();
-                let len = chunk.get_u32() as usize;
-                assert_eq!(len, chunk.len());
-                let tag = chunk.get_u8();
-                match ServerFrame::decode(tag, chunk).unwrap() {
-                    ServerFrame::Snapshot { more, members, .. } => (more, members),
-                    other => panic!("not a snapshot: {other:?}"),
-                }
-            })
-            .collect()
+    fn room(seed: u8, members: Vec<Member>) -> RoomRoster {
+        RoomRoster {
+            topic: Topic([seed; 32]),
+            members,
+        }
     }
 
-    fn assert_chunked(chunks: &[(bool, Vec<Member>)], expected: &[Member]) {
-        for (i, (more, chunk)) in chunks.iter().enumerate() {
-            assert_eq!(*more, i + 1 < chunks.len(), "MORE on chunk {i}");
-            assert!(chunk.len() <= SNAPSHOT_CHUNK_ENTRIES);
-            let body = SNAPSHOT_HEAD_LEN + chunk.iter().map(snapshot_entry_len).sum::<usize>();
-            assert!(
-                body <= SNAPSHOT_CHUNK_BYTES,
-                "chunk {i} has {body} body bytes"
-            );
+    /// Decodes chunks and checks each one's size and that every room arrives
+    /// whole and in order, split only where MORE says so. Returns the number
+    /// of members per chunk.
+    fn assert_chunked(
+        chunks: &[Bytes],
+        expected: &[RoomRoster],
+        (max_entries, max_body): (usize, usize),
+    ) -> Vec<usize> {
+        let mut whole: Vec<RoomRoster> = Vec::new();
+        let mut continues = false;
+        let mut sizes = Vec::new();
+        for chunk in chunks {
+            let mut chunk = chunk.clone();
+            assert_eq!(chunk.get_u32() as usize, chunk.len());
+            let tag = chunk.get_u8();
+            let body = chunk.len();
+            let ServerFrame::Roster { more, rooms } = ServerFrame::decode(tag, chunk).unwrap()
+            else {
+                panic!("not a roster");
+            };
+            let entries: usize = rooms.iter().map(|room| room.members.len()).sum();
+            assert!(entries <= max_entries);
+            assert!(body <= max_body || entries == 1, "{body} body bytes");
+            sizes.push(entries);
+            for (i, room) in rooms.into_iter().enumerate() {
+                if i == 0 && continues {
+                    let started = whole.last_mut().unwrap();
+                    assert_eq!(started.topic, room.topic);
+                    started.members.extend(room.members);
+                } else {
+                    whole.push(room);
+                }
+            }
+            continues = more;
         }
-        let union: Vec<Member> = chunks.iter().flat_map(|(_, m)| m.clone()).collect();
-        assert_eq!(union, expected);
+        assert!(!continues, "the last chunk has MORE");
+        assert_eq!(whole, expected);
+        sizes
     }
+
+    const CUTS: (usize, usize) = (ROSTER_CHUNK_ENTRIES, ROSTER_CHUNK_BYTES);
 
     #[test]
-    fn snapshots_are_chunked_by_entries() {
-        let topic = Topic([1; 32]);
-        let all = members(600, 16);
-        let chunks = encode_snapshot(topic, &all, SNAPSHOT_CHUNK_ENTRIES, SNAPSHOT_CHUNK_BYTES);
-        let decoded = decode_chunks(&chunks);
-        assert_eq!(
-            decoded.iter().map(|(_, m)| m.len()).collect::<Vec<_>>(),
-            [256, 256, 88]
-        );
-        assert_chunked(&decoded, &all);
-        assert_estimate(&chunks, &all);
+    fn rosters_are_chunked_by_members() {
+        let rooms = [room(1, members(600, 16))];
+        let chunks = encode_rosters(&rooms, CUTS.0, CUTS.1);
+        assert_eq!(assert_chunked(&chunks, &rooms, CUTS), [256, 256, 88]);
+        assert_estimate(&chunks, &rooms[0].members);
     }
 
     fn assert_estimate(chunks: &[Bytes], members: &[Member]) {
         let actual = chunks.iter().map(Bytes::len).sum::<usize>();
-        let estimate = snapshot_wire_len(members, SNAPSHOT_CHUNK_ENTRIES);
+        let estimate = roster_wire_len(members, ROSTER_CHUNK_ENTRIES);
         assert!(
-            actual.abs_diff(estimate) <= 2 * (5 + SNAPSHOT_HEAD_LEN),
+            actual.abs_diff(estimate) <= 2 * (5 + ROSTER_HEAD_LEN + ROOM_HEAD_LEN),
             "{actual} vs {estimate}"
         );
     }
 
     #[test]
-    fn snapshots_are_chunked_by_bytes() {
-        let topic = Topic([2; 32]);
+    fn rosters_are_chunked_by_bytes() {
         // 1024 members with maximal blobs: ~1 MiB, far above one chunk.
-        let all = members(MAX_MEMBERS_PER_TOPIC, MAX_ANNOUNCE_LEN);
-        let chunks = encode_snapshot(topic, &all, SNAPSHOT_CHUNK_ENTRIES, SNAPSHOT_CHUNK_BYTES);
-        let decoded = decode_chunks(&chunks);
-        assert!(decoded.len() >= 5, "{} chunks", decoded.len());
-        assert!(
-            decoded
-                .iter()
-                .all(|(_, m)| m.len() < SNAPSHOT_CHUNK_ENTRIES)
-        );
-        assert_chunked(&decoded, &all);
-        assert_estimate(&chunks, &all);
+        let rooms = [room(2, members(MAX_MEMBERS_PER_TOPIC, MAX_PRESENCE_LEN))];
+        let chunks = encode_rosters(&rooms, CUTS.0, CUTS.1);
+        let sizes = assert_chunked(&chunks, &rooms, CUTS);
+        assert!(sizes.len() >= 5, "{} chunks", sizes.len());
+        assert!(sizes.iter().all(|entries| *entries < ROSTER_CHUNK_ENTRIES));
+        assert_estimate(&chunks, &rooms[0].members);
+        // A member larger than the cut still goes out, alone.
+        let rooms = [room(3, members(3, 2048))];
+        let chunks = encode_rosters(&rooms, 256, 1024);
+        assert_eq!(assert_chunked(&chunks, &rooms, (256, 1024)), [1, 1, 1]);
     }
 
+    /// Rooms share chunks; one that does not fit is split or starts the
+    /// next chunk, and empty rooms are still listed.
     #[test]
-    fn empty_and_small_snapshots_are_one_chunk() {
-        let topic = Topic([3; 32]);
-        let decoded = decode_chunks(&encode_snapshot(topic, &[], 256, SNAPSHOT_CHUNK_BYTES));
-        assert_eq!(decoded, vec![(false, vec![])]);
-        let few = members(3, 112);
-        let decoded = decode_chunks(&encode_snapshot(topic, &few, 256, SNAPSHOT_CHUNK_BYTES));
-        assert_eq!(decoded, vec![(false, few)]);
-        // An oversized entry still goes out, alone.
-        let big = members(3, 2048);
-        let decoded = decode_chunks(&encode_snapshot(topic, &big, 256, 1024));
-        assert_eq!(decoded.len(), 3);
-        assert_chunked_loosely(&decoded, &big);
-    }
+    fn many_rooms_share_chunks() {
+        let small: Vec<RoomRoster> = (1..=30).map(|i| room(i, members(3, 112))).collect();
+        let chunks = encode_rosters(&small, CUTS.0, CUTS.1);
+        assert_eq!(assert_chunked(&chunks, &small, CUTS), [90]);
 
-    fn assert_chunked_loosely(chunks: &[(bool, Vec<Member>)], expected: &[Member]) {
-        let union: Vec<Member> = chunks.iter().flat_map(|(_, m)| m.clone()).collect();
-        assert_eq!(union, expected);
-        assert!(chunks[..chunks.len() - 1].iter().all(|(more, _)| *more));
-        assert!(!chunks.last().unwrap().0);
+        let mixed = [
+            room(1, vec![]),
+            room(2, members(3, 8)),
+            room(3, members(5, 8)),
+            room(4, vec![]),
+            room(5, members(1, 8)),
+            room(6, vec![]),
+        ];
+        let chunks = encode_rosters(&mixed, 4, CUTS.1);
+        assert_eq!(assert_chunked(&chunks, &mixed, (4, CUTS.1)), [4, 4, 1]);
+        for max_body in (100..1200).step_by(7) {
+            for max_entries in 1..8 {
+                let chunks = encode_rosters(&mixed, max_entries, max_body);
+                assert_chunked(&chunks, &mixed, (max_entries, max_body));
+            }
+        }
+
+        // The most rooms one connection follows, all empty, take one chunk.
+        let empty: Vec<RoomRoster> = (0..MAX_TOPICS_PER_CONNECTION)
+            .map(|i| room(i as u8, vec![]))
+            .collect();
+        assert_eq!(encode_rosters(&empty, CUTS.0, CUTS.1).len(), 1);
+        assert!(encode_rosters(&[], CUTS.0, CUTS.1).is_empty());
     }
 
     #[tokio::test]
@@ -1099,10 +1292,36 @@ mod tests {
             }
         );
 
-        assert!(ClientFrame::decode(tag::SUBSCRIBE, Bytes::from_static(&[0; 31])).is_err());
         // PUBLISH_TO needs a whole recipient id after the topic.
         assert!(ClientFrame::decode(tag::PUBLISH_TO, Bytes::from_static(&[1; 63])).is_err());
-        assert!(ClientFrame::decode(tag::SUBSCRIBE, Bytes::from_static(&[0; 33])).is_err());
+        // A body that ends inside an entry is malformed as a whole.
+        let follow = ClientFrame::Follow {
+            rooms: vec![
+                presence(Topic([1; 32]), b"ok"),
+                presence(Topic([2; 32]), b"cut"),
+            ],
+        }
+        .encode()
+        .slice(5..);
+        for cut in [1, 3, 4, 20, 38] {
+            let body = follow.slice(..follow.len() - cut);
+            assert!(ClientFrame::decode(tag::FOLLOW, body).is_err(), "cut {cut}");
+        }
+        for len in [1, 31, 33, 63] {
+            let body = Bytes::from(vec![1; len]);
+            assert!(ClientFrame::decode(tag::UNFOLLOW, body).is_err());
+        }
+        // LISTEN takes exactly one flag, 0 or 1.
+        for tail in [&[][..], &[2], &[1, 0]] {
+            let body = Bytes::from([&[1; 32][..], tail].concat());
+            assert!(ClientFrame::decode(tag::LISTEN, body).is_err());
+        }
+        // ROSTER needs its flags, ONLINE and OFFLINE a valid id.
+        assert!(ServerFrame::decode(tag::ROSTER, Bytes::new()).is_err());
+        assert!(ServerFrame::decode(tag::ONLINE, Bytes::from_static(&[1; 31])).is_err());
+        assert!(ServerFrame::decode(tag::OFFLINE, Bytes::new()).is_err());
+        // The tag PRESENCE had in sfu/2 is unknown now.
+        assert!(ServerFrame::decode(0x34, Bytes::from_static(&[1; 64])).is_err());
         assert!(ServerFrame::decode(0x99, Bytes::new()).is_err());
         assert!(ServerFrame::decode(tag::ERROR, Bytes::from_static(b"short")).is_err());
     }
@@ -1149,11 +1368,8 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_layout_and_datagrams() {
+    fn topics_and_datagrams() {
         let topic = Topic([0xAB; 32]);
-        let encoded = ClientFrame::Subscribe { topic }.encode();
-        assert_eq!(&encoded[..5], &[0, 0, 0, 33, 0x21]);
-        assert_eq!(&encoded[5..], &[0xAB; 32]);
         assert_eq!(&frame_header(tag::DELIVER, 32)[..], &[0, 0, 0, 33, 0x35]);
 
         let dg = datagram(&topic, b"voice");

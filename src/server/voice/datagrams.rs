@@ -7,9 +7,9 @@ use crate::server::{
     Shared, Stats, data_channels::queues::MemberHandle, limits::rate_limiter::Bucket,
 };
 
-/// Forwards each `topic ‖ payload` datagram to the topic's other
-/// subscribers, best effort. Datagrams over the rate limit or for topics the
-/// sender has not joined are dropped.
+/// Forwards each `topic ‖ payload` datagram to the topic's other members that
+/// are listening, best effort. Datagrams over the rate limit or for topics
+/// the sender does not follow are dropped.
 pub(crate) async fn datagram_loop(handle: MemberHandle, shared: Arc<Shared>) {
     let stats = &shared.stats;
     let mut rate = Bucket::new(shared.limits.datagram_rate);

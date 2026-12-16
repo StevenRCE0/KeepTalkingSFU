@@ -21,8 +21,8 @@ use crate::server::{
 };
 
 /// What every reader of one connection shares: the queues towards it and
-/// the publish budget, which spans the session stream (ANNOUNCE) and every
-/// lane (PUBLISH, PUBLISH_TO).
+/// the publish budget, which spans the session stream (replaced presences)
+/// and every lane (PUBLISH, PUBLISH_TO).
 pub(crate) struct Readers {
     pub(crate) handle: MemberHandle,
     pub(crate) shared: Arc<Shared>,

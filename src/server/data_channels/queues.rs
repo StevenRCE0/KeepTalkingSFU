@@ -9,10 +9,10 @@ use std::sync::{
 
 use bytes::Bytes;
 use iroh::{EndpointId, endpoint::Connection};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::bulk::BulkQueue;
-use crate::proto::{Lane, Member, ServerFrame, Topic, close, frame_header, tag};
+use crate::proto::{Lane, Member, RoomRoster, ServerFrame, Topic, close, frame_header, tag};
 use crate::server::Stats;
 
 /// A DELIVER frame, encoded once and shared by every recipient: a fresh
@@ -44,12 +44,72 @@ impl Deliver {
     }
 }
 
-/// Something queued on the session stream.
+/// One client frame (or one ended connection) being applied to its rooms,
+/// held while it is. Everything it queues carries a [`Settled`], which is how
+/// a session writer knows when the last of it is in the queue.
+pub(crate) struct Batch {
+    _open: watch::Sender<()>,
+    settled: Settled,
+}
+
+#[derive(Clone)]
+pub(crate) struct Settled(watch::Receiver<()>);
+
+impl Batch {
+    pub(crate) fn new() -> Self {
+        let (open, settled) = watch::channel(());
+        Self {
+            _open: open,
+            settled: Settled(settled),
+        }
+    }
+
+    pub(crate) fn settled(&self) -> Settled {
+        self.settled.clone()
+    }
+}
+
+impl Settled {
+    /// Waits until the batch is dropped, which applying a frame never
+    /// delays: it runs without awaiting anything.
+    pub(crate) async fn wait(mut self) {
+        while self.0.changed().await.is_ok() {}
+    }
+}
+
+/// One device appearing in, changing its presence in or leaving one room,
+/// shared by every recipient.
+pub(crate) struct Change {
+    pub(crate) id: EndpointId,
+    pub(crate) topic: Topic,
+    /// Its presence, or `None` once it left.
+    pub(crate) presence: Option<Bytes>,
+    pub(crate) settled: Settled,
+}
+
+impl Change {
+    /// Whether the two can share an ONLINE or an OFFLINE.
+    pub(crate) fn merges_with(&self, other: &Change) -> bool {
+        self.id == other.id && self.presence.is_some() == other.presence.is_some()
+    }
+
+    /// Bytes of the frame that would carry this change alone.
+    fn wire_len(&self) -> usize {
+        5 + 64 + self.presence.as_ref().map_or(0, |blob| 4 + blob.len())
+    }
+}
+
+/// Something queued on the session stream. The writer turns neighbouring
+/// rosters, and neighbouring changes of one device, into shared frames.
 pub(crate) enum SessionItem {
-    /// An encoded frame, shared with every other recipient.
-    Frame(Bytes),
-    /// A room snapshot, encoded into chunks by the writer.
-    Snapshot { topic: Topic, members: Vec<Member> },
+    /// An encoded ERROR.
+    Error(Bytes),
+    /// A newly followed room.
+    Roster {
+        room: RoomRoster,
+        settled: Settled,
+    },
+    Change(Arc<Change>),
 }
 
 pub(crate) struct Queued<T> {
@@ -119,15 +179,25 @@ impl MemberHandle {
         true
     }
 
-    pub(crate) fn push_session(&self, item: SessionItem, size: usize) {
+    fn push_session(&self, item: SessionItem, size: usize) {
         if self.reserve(size) && self.out.session.send(Queued { item, size }).is_err() {
             self.out.budget.release(size);
         }
     }
 
-    pub(crate) fn push_frame(&self, frame: Bytes) {
-        let size = frame.len();
-        self.push_session(SessionItem::Frame(frame), size);
+    pub(crate) fn push_roster(
+        &self,
+        topic: Topic,
+        members: Vec<Member>,
+        size: usize,
+        settled: Settled,
+    ) {
+        let room = RoomRoster { topic, members };
+        self.push_session(SessionItem::Roster { room, settled }, size);
+    }
+
+    pub(crate) fn push_change(&self, change: &Arc<Change>) {
+        self.push_session(SessionItem::Change(change.clone()), change.wire_len());
     }
 
     /// Queues a DELIVER on `lane`. Never logs: callers hold a room lock.
@@ -156,12 +226,12 @@ impl MemberHandle {
     }
 
     pub(crate) fn error(&self, topic: Option<Topic>, reason: impl Into<String>) {
-        self.push_frame(
-            ServerFrame::Error {
-                topic,
-                reason: reason.into(),
-            }
-            .encode(),
-        );
+        let frame = ServerFrame::Error {
+            topic,
+            reason: reason.into(),
+        }
+        .encode();
+        let size = frame.len();
+        self.push_session(SessionItem::Error(frame), size);
     }
 }

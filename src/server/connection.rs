@@ -2,7 +2,7 @@
 //! connection's readers, writers and queues together until it ends.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -150,7 +150,7 @@ async fn serve_connection(conn: Connection, shared: &Arc<Shared>) {
     let lanes = tokio::spawn(accept_lanes(conn.clone(), readers.clone()));
     let mut session = Session {
         readers,
-        subscribed: HashSet::new(),
+        followed: HashMap::new(),
         join_rate: Bucket::new(limits.join_rate),
     };
     let result = session.read_loop(&mut recv).await;

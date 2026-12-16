@@ -27,8 +27,9 @@
 //!   windows.
 //! - **Inbound.** Frames are read incrementally (a peer must send bytes to
 //!   make us allocate them), so partly received frames take at most one
-//!   frame per open stream. PUBLISH+PUBLISH_TO+ANNOUNCE (all lanes), room
-//!   joins and datagrams each go through a token bucket per connection.
+//!   frame per open stream. PUBLISH+PUBLISH_TO (all lanes) with replaced
+//!   presences, newly followed rooms, and datagrams each go through a token
+//!   bucket per connection.
 //! - **Outbound.** A DELIVER is encoded once and the same [`Bytes`](bytes::Bytes) are
 //!   queued for every recipient, sliced from the publisher's received body.
 //!   The session stream and the control and interactive lanes share one
@@ -39,8 +40,9 @@
 //!   queued bulk deliveries are dropped, and a bulk stream that makes no
 //!   progress for `stall_timeout` is reset; the connection stays.
 //! - **Rooms.** Sharded by topic. A lock is held only to update membership
-//!   and enqueue already-encoded frames (snapshots are encoded later, by the
-//!   receiving connection's writer); logging happens outside it.
+//!   and queue the change, which every recipient shares; the receiving
+//!   connection's writer merges and encodes it later, and logging happens
+//!   outside the lock.
 
 mod connection;
 mod data_channels;
@@ -246,7 +248,7 @@ impl Sfu {
         self.endpoint.bound_sockets()
     }
 
-    /// Current subscribers of a topic, for diagnostics and tests.
+    /// Current members of a topic's room, for diagnostics and tests.
     pub fn members(&self, topic: Topic) -> Vec<EndpointId> {
         self.shared.rooms.members(topic)
     }
@@ -260,7 +262,7 @@ impl Sfu {
         self.shared.stats.clone()
     }
 
-    /// (rooms, subscriptions) right now.
+    /// (rooms, memberships) right now.
     pub fn occupancy(&self) -> (usize, usize) {
         self.shared.rooms.occupancy()
     }

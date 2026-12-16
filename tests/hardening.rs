@@ -11,12 +11,12 @@ use common::*;
 use iroh::endpoint::Connection;
 use keeptalking_sfu::{
     client::{Inbox, SfuClient},
-    proto::{ClientFrame, Lane, SFU_ALPN, ServerFrame, Topic, close},
+    proto::{Lane, SFU_ALPN, ServerFrame, Topic, close},
     server::{Limits, Rate},
 };
 
 /// A publisher, a healthy reader and a reader that never reads, all in one
-/// room. The non-reader's connection is open and subscribed.
+/// room. The non-reader's connection is open and in the room.
 struct SlowRoom {
     topic: Topic,
     publisher: SfuClient,
@@ -36,12 +36,12 @@ async fn slow_room(h: &Harness) -> SlowRoom {
     );
     let (publisher, mut pa) = h.direct_client(&ea).await;
     let (healthy, mut healthy_rx) = h.direct_client(&ec).await;
-    publisher.subscribe(topic).await.unwrap();
+    publisher.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut pa).await;
-    healthy.subscribe(topic).await.unwrap();
+    healthy.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut healthy_rx).await;
     let mut slow = h.raw(&es).await;
-    slow.send(ClientFrame::Subscribe { topic }).await;
+    slow.send(follow(topic, Bytes::new())).await;
     eventually("the slow reader to join", || {
         h.sfu.members(topic).len() == 3
     })
@@ -82,11 +82,11 @@ async fn publish_and_check_healthy(room: &mut SlowRoom, lane: Lane, count: usize
     while delivered < count || !slow_left {
         tokio::select! {
             frame = room.healthy_rx.frames.recv() => match frame {
-                Some(ServerFrame::Left { id, .. }) => {
+                Some(ServerFrame::Offline { id, .. }) => {
                     assert_eq!(id, room.slow_id);
                     slow_left = true;
                 }
-                Some(ServerFrame::Joined { .. }) => {}
+                Some(ServerFrame::Online { .. }) => {}
                 Some(other) => panic!("unexpected {other:?}"),
                 None => closed(delivered),
             },
@@ -195,11 +195,11 @@ async fn publish_rate_limit_by_frames() {
     let (ea, eb) = (h.endpoint(false).await, h.endpoint(false).await);
     let (a, mut ra) = h.direct_client(&ea).await;
     let (b, mut rb) = h.direct_client(&eb).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rb).await;
-    next(&mut ra).await; // joined b
+    next(&mut ra).await; // online b
 
     // One bucket across lanes, broadcast and directed alike.
     for i in 0..30 {
@@ -224,8 +224,8 @@ async fn publish_rate_limit_by_frames() {
     assert_quiet(&mut rb).await;
 }
 
-/// PUBLISH (lane streams) and ANNOUNCE (session stream) share a byte
-/// budget.
+/// PUBLISH (lane streams) and replaced presences (session stream) share a
+/// byte budget.
 #[tokio::test]
 async fn publish_rate_limit_by_bytes() {
     let h = Harness::with_limits(Limits {
@@ -242,29 +242,31 @@ async fn publish_rate_limit_by_bytes() {
     let (ea, eb) = (h.endpoint(false).await, h.endpoint(false).await);
     let (a, mut ra) = h.direct_client(&ea).await;
     let (b, mut rb) = h.direct_client(&eb).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rb).await;
-    next(&mut ra).await; // joined b
+    next(&mut ra).await; // online b
 
     for lane in [Lane::Interactive, Lane::Bulk, Lane::Control] {
         a.publish(lane, topic, bytes(60 * 1024)).await.unwrap();
     }
     let (delivered, refused) = tally(&mut rb, &mut ra, topic, 3).await;
     assert_eq!((delivered, refused), (2, 1));
-    // The bucket holds ~8 KiB now: a small announce passes, a large one
-    // does not.
-    a.announce(topic, bytes(512)).await.unwrap();
-    assert!(matches!(next(&mut rb).await, ServerFrame::Presence { .. }));
-    for _ in 0..20 {
-        a.announce(topic, bytes(1024)).await.unwrap();
+    // The bucket holds ~8 KiB now: a small presence passes, many large
+    // ones do not. (An unchanged one would be free.)
+    a.follow([(topic, bytes(512))]).await.unwrap();
+    assert!(matches!(next(&mut rb).await, ServerFrame::Online { .. }));
+    for i in 0..20u8 {
+        a.follow([(topic, Bytes::from(vec![i; 1024]))])
+            .await
+            .unwrap();
     }
     // The publisher only ever hears refusals.
     assert_eq!(next(&mut ra).await, error(topic, "rate limited"));
 }
 
-/// Room joins are rate limited too; a refused join does not subscribe.
+/// Newly followed rooms are rate limited too, one by one even in one FOLLOW.
 #[tokio::test]
 async fn join_rate_limit() {
     let h = Harness::with_limits(Limits {
@@ -275,18 +277,22 @@ async fn join_rate_limit() {
     let ea = h.endpoint(false).await;
     let (a, mut ra) = h.direct_client(&ea).await;
     let topics: Vec<Topic> = (0..5).map(|_| random_topic()).collect();
-    for topic in &topics {
-        a.subscribe(*topic).await.unwrap();
-    }
-    for topic in &topics[..3] {
-        assert_eq!(next(&mut ra).await, snapshot(*topic, vec![]));
-    }
+    a.follow(topics.iter().map(|topic| (*topic, Bytes::new())))
+        .await
+        .unwrap();
+    let ServerFrame::Roster { rooms, .. } = next(&mut ra).await else {
+        panic!("expected a roster");
+    };
+    assert_eq!(
+        rooms.iter().map(|r| r.topic).collect::<Vec<_>>(),
+        topics[..3]
+    );
     for topic in &topics[3..] {
         assert_eq!(next(&mut ra).await, error(*topic, "rate limited"));
         assert!(h.sfu.members(*topic).is_empty());
     }
-    // A duplicate subscribe is free.
-    a.subscribe(topics[0]).await.unwrap();
+    // Following a room again is free.
+    a.follow([(topics[0], Bytes::new())]).await.unwrap();
     assert_quiet(&mut ra).await;
 }
 
@@ -302,10 +308,13 @@ async fn datagram_rate_limit() {
     let (ea, eb) = (h.endpoint(false).await, h.endpoint(false).await);
     let (a, mut ra) = h.direct_client(&ea).await;
     let (b, mut rb) = h.direct_client(&eb).await;
-    a.subscribe(topic).await.unwrap();
+    a.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut ra).await;
-    b.subscribe(topic).await.unwrap();
+    b.follow([(topic, Bytes::new())]).await.unwrap();
     next(&mut rb).await;
+
+    b.listen(topic, true).await.unwrap();
+    applied(&b, &mut rb).await;
 
     for _ in 0..40 {
         a.send_datagram(&topic, b"voice").unwrap();
@@ -387,6 +396,6 @@ async fn connection_cap_refuses_handshakes() {
     .await;
     let mut third = h.raw(&endpoints[2]).await;
     let topic = random_topic();
-    third.send(ClientFrame::Subscribe { topic }).await;
-    assert_eq!(third.next().await, snapshot(topic, vec![]));
+    third.send(follow(topic, Bytes::new())).await;
+    assert_eq!(third.next().await, roster(topic, vec![]));
 }

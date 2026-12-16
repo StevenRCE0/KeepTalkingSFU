@@ -1,4 +1,4 @@
-//! `kt-probe`: subscribes to a topic on `kt-sfu` and measures both
+//! `kt-probe`: follows a topic on `kt-sfu` and measures both
 //! delivery paths with every other probe in it:
 //!
 //! - **Mesh:** a direct iroh connection per peer — time to connect,
@@ -47,8 +47,8 @@ use url::Url;
 use uuid::Uuid;
 
 const PROBE_ALPN: &[u8] = b"keeptalking/probe/1";
-/// Presence blob a probe announces. The SDK announces a context-sealed blob
-/// here instead; the probe keeps it readable.
+/// A probe's presence blob. The SDK sends a context-sealed blob here instead;
+/// the probe keeps it readable.
 const BLOB_MAGIC: &[u8] = b"kt-probe/1:";
 /// Size of the one bulk publish a probe makes per run.
 const BULK_PROBE_LEN: usize = 256 * 1024;
@@ -59,7 +59,7 @@ const BULK_PROBE_LEN: usize = 256 * 1024;
     about = "Probe a kt-sfu: SFU fan-out + full-mesh peer connections"
 )]
 enum Command {
-    /// Subscribe to a topic and connect to every other probe in it.
+    /// Follow a topic and connect to every other probe in it.
     Room(RoomArgs),
     /// Mint a wake handle and send one wake through it. With a made-up
     /// token, APNs answering 400 BadDeviceToken proves the SFU's key, key
@@ -274,10 +274,10 @@ async fn room(args: RoomArgs) -> Result<()> {
     let (sfu, mut inbox) = SfuClient::connect(&endpoint, sfu_addr).await?;
     let sfu = Arc::new(sfu);
     println!("sfu      connected in {:?}", started.elapsed());
-    sfu.subscribe(topic).await?;
     let mut blob = BytesMut::from(BLOB_MAGIC);
     blob.put_slice(me.as_bytes());
-    sfu.announce(topic, blob.freeze()).await?;
+    sfu.follow([(topic, blob.freeze())]).await?;
+    sfu.listen(topic, true).await?;
 
     let mesh = Arc::new(Mesh {
         endpoint: endpoint.clone(),
@@ -336,8 +336,8 @@ struct Mesh {
     /// Every peer ever seen; entries stay after a peer leaves so the
     /// summary covers them.
     peers: Mutex<HashMap<EndpointId, Arc<PeerStats>>>,
-    /// Set once our SNAPSHOT arrived: only then may we publish (lane
-    /// streams are not ordered against our SUBSCRIBE).
+    /// Set once our ROSTER arrived: only then may we publish (lane streams
+    /// are not ordered against our FOLLOW).
     joined: tokio::sync::watch::Sender<bool>,
     /// When our bulk publish went out, and to how many peers.
     bulk_sent: Mutex<Option<(Duration, usize)>>,
@@ -371,16 +371,22 @@ struct PeerStats {
 impl Mesh {
     fn session_frame(self: &Arc<Self>, frame: ServerFrame) {
         match frame {
-            ServerFrame::Snapshot { members, .. } => {
-                println!("room     snapshot: {} other member(s)", members.len());
-                for member in members {
-                    self.learn(member.id, &member.blob);
+            ServerFrame::Roster { rooms, .. } => {
+                for room in rooms {
+                    println!("room     roster: {} other member(s)", room.members.len());
+                    for member in room.members {
+                        self.learn(member.id, &member.blob);
+                    }
                 }
                 self.joined.send_replace(true);
             }
-            ServerFrame::Joined { id, .. } => println!("room     + {}", id.fmt_short()),
-            ServerFrame::Presence { id, blob, .. } => self.learn(id, &blob),
-            ServerFrame::Left { id, .. } => {
+            ServerFrame::Online { id, rooms } => {
+                println!("room     + {}", id.fmt_short());
+                for room in rooms {
+                    self.learn(id, &room.blob);
+                }
+            }
+            ServerFrame::Offline { id, .. } => {
                 println!("room     - {}", id.fmt_short());
                 self.forget(id);
             }

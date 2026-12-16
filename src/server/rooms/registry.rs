@@ -1,18 +1,18 @@
-//! Rooms: membership per topic, sharded, and the fan-out of session events,
-//! DELIVERs and datagram targets to members.
+//! Rooms: membership per topic, sharded, and the fan-out of membership
+//! changes, DELIVERs and datagram targets to members.
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use bytes::Bytes;
 use iroh::{EndpointId, endpoint::Connection};
 
-use crate::proto::{Lane, Member, ServerFrame, Topic, snapshot_wire_len};
+use crate::proto::{Lane, Member, Topic, roster_wire_len};
 use crate::server::{
     Limits,
-    data_channels::queues::{Deliver, MemberHandle, SessionItem},
+    data_channels::queues::{Batch, Change, Deliver, MemberHandle},
 };
 
 /// Room shards; topics are uniformly random, so any byte picks a shard.
@@ -21,6 +21,8 @@ const SHARDS: usize = 64;
 struct Slot {
     handle: MemberHandle,
     blob: Bytes,
+    /// Whether the member gets the room's datagrams.
+    listening: bool,
 }
 
 type Room = HashMap<EndpointId, Slot>;
@@ -33,10 +35,9 @@ pub(crate) enum Refusal {
 }
 
 /// Rooms keyed by topic, members keyed by endpoint id, sharded by topic.
-/// Every membership change and the frames it causes are queued under the
-/// room's shard lock, so each client sees a room's session events in a
-/// consistent order (snapshot first). Frames are encoded before taking the
-/// lock (a snapshot by the receiving writer) and nothing logs under it.
+/// Every membership change is queued under the room's shard lock, so each
+/// client sees a room's changes in a consistent order (roster first). The
+/// receiving writer encodes and merges them, and nothing logs under the lock.
 pub(crate) struct Rooms {
     shards: Box<[Mutex<HashMap<Topic, Room>>]>,
     max_members: usize,
@@ -48,7 +49,7 @@ impl Rooms {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             max_members: limits.max_members_per_topic.max(1),
-            chunk_entries: limits.snapshot_chunk_entries.max(1),
+            chunk_entries: limits.roster_chunk_entries.max(1),
         }
     }
 
@@ -57,14 +58,17 @@ impl Rooms {
         self.shards[index].lock().expect("rooms lock")
     }
 
-    /// Adds the connection to the room and queues its snapshot. Returns the
-    /// new room size, or `None` (changing nothing) if the room is full.
-    pub(crate) fn join(&self, topic: Topic, handle: &MemberHandle) -> Option<usize> {
-        let joined = ServerFrame::Joined {
-            topic,
-            id: handle.peer,
-        }
-        .encode();
+    /// Adds the connection to the room with its presence and queues its
+    /// roster. Returns the new room size, or `None` (changing nothing) if the
+    /// room is full.
+    pub(crate) fn follow(
+        &self,
+        topic: Topic,
+        handle: &MemberHandle,
+        blob: Bytes,
+        batch: &Batch,
+    ) -> Option<usize> {
+        let online = change(topic, handle, Some(blob.clone()), batch);
         let mut shard = self.shard(&topic);
         let room = shard.entry(topic).or_default();
         // A newer connection from the same endpoint takes its slot over;
@@ -77,7 +81,8 @@ impl Rooms {
             handle.peer,
             Slot {
                 handle: handle.clone(),
-                blob: Bytes::new(),
+                blob,
+                listening: false,
             },
         );
         let members: Vec<Member> = room
@@ -88,28 +93,27 @@ impl Rooms {
                 blob: slot.blob.clone(),
             })
             .collect();
-        let size = snapshot_wire_len(&members, self.chunk_entries);
-        handle.push_session(SessionItem::Snapshot { topic, members }, size);
-        broadcast(room, handle.peer, &joined);
+        let size = roster_wire_len(&members, self.chunk_entries);
+        handle.push_roster(topic, members, size, batch.settled());
+        broadcast(room, &online);
         Some(room.len())
     }
 
     /// Removes the connection's slot (if it still owns it) and tells the
     /// room. Returns the remaining size if it left.
-    pub(crate) fn leave(&self, topic: Topic, handle: &MemberHandle) -> Option<usize> {
-        let left = ServerFrame::Left {
-            topic,
-            id: handle.peer,
-        }
-        .encode();
+    pub(crate) fn unfollow(
+        &self,
+        topic: Topic,
+        handle: &MemberHandle,
+        batch: &Batch,
+    ) -> Option<usize> {
+        let offline = change(topic, handle, None, batch);
         let mut shard = self.shard(&topic);
         let room = shard.get_mut(&topic)?;
         // Only the connection that owns the slot may vacate it.
-        if !owns_slot(room, handle) {
-            return None;
-        }
+        owned_slot(room, handle)?;
         room.remove(&handle.peer);
-        broadcast(room, handle.peer, &left);
+        broadcast(room, &offline);
         let size = room.len();
         if size == 0 {
             shard.remove(&topic);
@@ -117,24 +121,39 @@ impl Rooms {
         Some(size)
     }
 
-    /// Stores the blob and relays it as PRESENCE. False if the connection
-    /// no longer owns its slot.
-    pub(crate) fn announce(&self, topic: Topic, handle: &MemberHandle, blob: Bytes) -> bool {
-        let presence = ServerFrame::Presence {
-            topic,
-            id: handle.peer,
-            blob: blob.clone(),
-        }
-        .encode();
+    /// Replaces the connection's presence and tells the room. False if the
+    /// connection no longer owns its slot.
+    pub(crate) fn replace_presence(
+        &self,
+        topic: Topic,
+        handle: &MemberHandle,
+        blob: Bytes,
+        batch: &Batch,
+    ) -> bool {
+        let online = change(topic, handle, Some(blob.clone()), batch);
         let mut shard = self.shard(&topic);
         let Some(room) = shard.get_mut(&topic) else {
             return false;
         };
-        match room.get_mut(&handle.peer) {
-            Some(slot) if slot.handle.conn_id == handle.conn_id => slot.blob = blob,
-            _ => return false,
-        }
-        broadcast(room, handle.peer, &presence);
+        let Some(slot) = owned_slot(room, handle) else {
+            return false;
+        };
+        slot.blob = blob;
+        broadcast(room, &online);
+        true
+    }
+
+    /// Starts or stops the room's datagrams towards the connection. False if
+    /// it no longer owns its slot.
+    pub(crate) fn listen(&self, topic: Topic, handle: &MemberHandle, on: bool) -> bool {
+        let mut shard = self.shard(&topic);
+        let slot = shard
+            .get_mut(&topic)
+            .and_then(|room| owned_slot(room, handle));
+        let Some(slot) = slot else {
+            return false;
+        };
+        slot.listening = on;
         true
     }
 
@@ -192,7 +211,8 @@ impl Rooms {
         Ok(1)
     }
 
-    /// Connections of the room's other members, if `handle` is subscribed.
+    /// Connections of the room's other listening members, if `handle` is in
+    /// the room.
     pub(crate) fn datagram_targets(
         &self,
         topic: Topic,
@@ -205,7 +225,7 @@ impl Rooms {
         }
         Some(
             room.iter()
-                .filter(|(id, _)| **id != handle.peer)
+                .filter(|(id, slot)| **id != handle.peer && slot.listening)
                 .map(|(_, slot)| slot.handle.conn.clone())
                 .collect(),
         )
@@ -234,11 +254,30 @@ fn owns_slot(room: &Room, handle: &MemberHandle) -> bool {
         .is_some_and(|slot| slot.handle.conn_id == handle.conn_id)
 }
 
-/// Queues `frame` on the session stream of everyone in `room` but `except`.
-fn broadcast(room: &Room, except: EndpointId, frame: &Bytes) {
+fn owned_slot<'a>(room: &'a mut Room, handle: &MemberHandle) -> Option<&'a mut Slot> {
+    room.get_mut(&handle.peer)
+        .filter(|slot| slot.handle.conn_id == handle.conn_id)
+}
+
+fn change(
+    topic: Topic,
+    handle: &MemberHandle,
+    presence: Option<Bytes>,
+    batch: &Batch,
+) -> Arc<Change> {
+    Arc::new(Change {
+        id: handle.peer,
+        topic,
+        presence,
+        settled: batch.settled(),
+    })
+}
+
+/// Queues `change` for everyone in `room` but the device it is about.
+fn broadcast(room: &Room, change: &Arc<Change>) {
     for (id, slot) in room {
-        if *id != except {
-            slot.handle.push_frame(frame.clone());
+        if *id != change.id {
+            slot.handle.push_change(change);
         }
     }
 }
